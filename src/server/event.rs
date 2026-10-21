@@ -388,13 +388,21 @@ impl SurfaceEvents {
                 let mut role = data.get::<&mut SurfaceRole>().unwrap();
                 if let SurfaceRole::Toplevel(Some(toplevel)) = &mut *role {
                     let prev_fs = toplevel.fullscreen;
+                    let prev_max = toplevel.maximized;
                     toplevel.fullscreen =
                         states.contains(&(u32::from(xdg_toplevel::State::Fullscreen) as u8));
-                    if toplevel.fullscreen != prev_fs {
-                        state.connection.set_fullscreen(
+                    toplevel.maximized =
+                        states.contains(&(u32::from(xdg_toplevel::State::Maximized) as u8));
+                    // Rewrite the whole _NET_WM_STATE whenever either bit changes, since it has to
+                    // list every active state, not just the one that changed.
+                    if toplevel.fullscreen != prev_fs || toplevel.maximized != prev_max {
+                        state.connection.set_net_wm_state(
                             *data.get::<&x::Window>().unwrap(),
                             toplevel.fullscreen,
+                            toplevel.maximized,
                         );
+                    }
+                    if toplevel.fullscreen != prev_fs {
                         if let Some(decorations) = toplevel.decoration.satellite.as_mut() {
                             decorations.handle_fullscreen(toplevel.fullscreen);
                         }

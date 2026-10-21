@@ -240,6 +240,7 @@ struct ToplevelData {
     toplevel: XdgToplevel,
     xdg: XdgSurfaceData,
     fullscreen: bool,
+    maximized: bool,
     decoration: decoration::DecorationsData,
 }
 
@@ -436,8 +437,8 @@ impl<S: X11Selection> XConnection for NoConnection<S> {
     fn raise_to_top(&mut self, _: x::Window) {
         debug!("could not raise window to top without XWayland initialized");
     }
-    fn set_fullscreen(&mut self, _: x::Window, _: bool) {
-        debug!("could not toggle fullscreen without XWayland initialized");
+    fn set_net_wm_state(&mut self, _: x::Window, _: bool, _: bool) {
+        debug!("could not set _NET_WM_STATE without XWayland initialized");
     }
     fn set_window_dims(&mut self, _: x::Window, _: crate::server::PendingSurfaceState) -> bool {
         debug!("could not set window dimensions without XWayland initialized");
@@ -1196,39 +1197,70 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         self.last_focused_toplevel.unwrap_or(x::WINDOW_NONE)
     }
 
-    pub fn set_fullscreen(&mut self, window: x::Window, state: super::xstate::SetState) {
+    /// Calls `f` with the mapped toplevel for `window`, logging why if there isn't one.
+    /// `what` names the request in those logs.
+    fn with_toplevel(&self, window: x::Window, what: &str, f: impl FnOnce(&ToplevelData)) {
         let Some(data) = self
             .windows
             .get(&window)
             .copied()
             .and_then(|id| self.world.entity(id).ok())
         else {
-            warn!("Tried to set unknown window {window:?} fullscreen");
+            warn!("Tried to set unknown window {window:?} {what}");
             return;
         };
 
         let Some(role) = data.get::<&SurfaceRole>() else {
-            warn!("Tried to set window without role fullscreen: {window:?}");
+            warn!("Tried to set window without role {what}: {window:?}");
             return;
         };
 
         let SurfaceRole::Toplevel(Some(toplevel)) = &*role else {
-            warn!("Tried to set an unmapped toplevel or non toplevel fullscreen: {window:?}");
+            warn!("Tried to set an unmapped toplevel or non toplevel {what}: {window:?}");
             return;
         };
 
-        use crate::xstate::SetState;
-        match state {
-            SetState::Add => toplevel.toplevel.set_fullscreen(None),
-            SetState::Remove => toplevel.toplevel.unset_fullscreen(),
-            SetState::Toggle => {
-                if toplevel.fullscreen {
-                    toplevel.toplevel.unset_fullscreen()
-                } else {
-                    toplevel.toplevel.set_fullscreen(None)
+        f(toplevel);
+    }
+
+    pub fn set_fullscreen(&mut self, window: x::Window, state: super::xstate::SetState) {
+        self.with_toplevel(window, "fullscreen", |toplevel| {
+            use crate::xstate::SetState;
+            match state {
+                SetState::Add => toplevel.toplevel.set_fullscreen(None),
+                SetState::Remove => toplevel.toplevel.unset_fullscreen(),
+                SetState::Toggle => {
+                    if toplevel.fullscreen {
+                        toplevel.toplevel.unset_fullscreen()
+                    } else {
+                        toplevel.toplevel.set_fullscreen(None)
+                    }
                 }
             }
-        }
+        });
+    }
+
+    pub fn set_maximized(&mut self, window: x::Window, state: super::xstate::SetState) {
+        self.with_toplevel(window, "maximized", |toplevel| {
+            use crate::xstate::SetState;
+            match state {
+                SetState::Add => toplevel.toplevel.set_maximized(),
+                SetState::Remove => toplevel.toplevel.unset_maximized(),
+                SetState::Toggle => {
+                    if toplevel.maximized {
+                        toplevel.toplevel.unset_maximized()
+                    } else {
+                        toplevel.toplevel.set_maximized()
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn set_minimized(&mut self, window: x::Window) {
+        self.with_toplevel(window, "minimized", |toplevel| {
+            toplevel.toplevel.set_minimized()
+        });
     }
 
     pub fn set_transient_for(&mut self, window: x::Window, parent: x::Window) {
@@ -1592,6 +1624,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             },
             toplevel,
             fullscreen: false,
+            maximized: false,
             decoration: DecorationsData {
                 wl: wl_decoration,
                 satellite: sat_decoration,

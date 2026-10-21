@@ -293,6 +293,8 @@ impl XState {
                 self.atoms.motif_wm_hints,
                 self.atoms.net_wm_state,
                 self.atoms.wm_fullscreen,
+                self.atoms.wm_maximized_vert,
+                self.atoms.wm_maximized_horz,
                 self.atoms.moveresize,
             ],
         );
@@ -559,13 +561,38 @@ impl XState {
 
                 trace!("_NET_WM_STATE ({action:?}) props: {prop1:?} {prop2:?}");
 
+                let mut maximized = false;
                 for prop in [prop1, prop2] {
                     match prop {
                         x if x == self.atoms.wm_fullscreen => {
                             server_state.set_fullscreen(e.window(), action);
                         }
+                        // Clients send VERT and HORZ together for one maximize request, so only
+                        // flag it here and apply the action once below. Applying it per prop would
+                        // flip the state twice for toggle.
+                        x if x == self.atoms.wm_maximized_vert
+                            || x == self.atoms.wm_maximized_horz =>
+                        {
+                            maximized = true;
+                        }
                         _ => {}
                     }
+                }
+                if maximized {
+                    server_state.set_maximized(e.window(), action);
+                }
+            }
+            x if x == self.atoms.wm_change_state => {
+                // Clients control the format of their own messages, so don't panic on a bad one.
+                let x::ClientMessageData::Data32(data) = e.data() else {
+                    warn!("WM_CHANGE_STATE with non-32-bit data for {:?}", e.window());
+                    return;
+                };
+                // Only IconicState (minimize) is actionable. NormalState (deiconify) and anything
+                // else are ignored.
+                match WmState::try_from(data[0]) {
+                    Ok(WmState::Iconic) => server_state.set_minimized(e.window()),
+                    _ => debug!("ignoring WM_CHANGE_STATE to state {}", data[0]),
                 }
             }
             x if x == self.atoms.active_win => {
@@ -913,6 +940,9 @@ xcb::atoms_struct! {
         wm_pid => b"_NET_WM_PID" only_if_exists = false,
         net_wm_state => b"_NET_WM_STATE" only_if_exists = false,
         wm_fullscreen => b"_NET_WM_STATE_FULLSCREEN" only_if_exists = false,
+        wm_maximized_vert => b"_NET_WM_STATE_MAXIMIZED_VERT" only_if_exists = false,
+        wm_maximized_horz => b"_NET_WM_STATE_MAXIMIZED_HORZ" only_if_exists = false,
+        wm_change_state => b"WM_CHANGE_STATE" only_if_exists = false,
         active_win => b"_NET_ACTIVE_WINDOW" only_if_exists = false,
         client_list => b"_NET_CLIENT_LIST" only_if_exists = false,
         supported => b"_NET_SUPPORTED" only_if_exists = false,
@@ -1367,12 +1397,16 @@ impl XConnection for RealConnection {
         true
     }
 
-    fn set_fullscreen(&mut self, window: x::Window, fullscreen: bool) {
-        let data = if fullscreen {
-            std::slice::from_ref(&self.atoms.wm_fullscreen)
-        } else {
-            &[]
-        };
+    fn set_net_wm_state(&mut self, window: x::Window, fullscreen: bool, maximized: bool) {
+        // _NET_WM_STATE is the full set of active states, so write every one that applies.
+        let mut data = Vec::with_capacity(3);
+        if fullscreen {
+            data.push(self.atoms.wm_fullscreen);
+        }
+        if maximized {
+            data.push(self.atoms.wm_maximized_vert);
+            data.push(self.atoms.wm_maximized_horz);
+        }
 
         if let Err(e) = self
             .connection
@@ -1381,10 +1415,10 @@ impl XConnection for RealConnection {
                 window,
                 property: self.atoms.net_wm_state,
                 r#type: x::ATOM_ATOM,
-                data,
+                data: &data,
             })
         {
-            warn!("Failed to set fullscreen state on {window:?} ({e})");
+            warn!("Failed to set _NET_WM_STATE on {window:?} ({e})");
         }
     }
 

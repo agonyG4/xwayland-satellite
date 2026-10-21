@@ -155,6 +155,7 @@ impl Compositor {
 struct WindowData {
     mapped: bool,
     fullscreen: bool,
+    maximized: bool,
     dims: WindowDims,
 }
 #[derive(Default)]
@@ -210,8 +211,10 @@ impl super::XConnection for FakeXConnection {
     }
 
     #[track_caller]
-    fn set_fullscreen(&mut self, window: xcb::x::Window, fullscreen: bool) {
-        self.window_mut(window).fullscreen = fullscreen;
+    fn set_net_wm_state(&mut self, window: xcb::x::Window, fullscreen: bool, maximized: bool) {
+        let data = self.window_mut(window);
+        data.fullscreen = fullscreen;
+        data.maximized = maximized;
     }
 
     #[track_caller]
@@ -717,6 +720,7 @@ impl TestFixture<FakeXConnection> {
                 height: 50,
             },
             fullscreen: false,
+            maximized: false,
         };
 
         self.new_window(window, false, data);
@@ -792,6 +796,7 @@ impl TestFixture<FakeXConnection> {
             mapped: true,
             dims,
             fullscreen: false,
+            maximized: false,
         };
         self.new_window(window, true, data);
         self.map_window(comp, window, &surface.obj, &buffer);
@@ -890,6 +895,7 @@ impl TestFixture<FakeXConnection> {
                 height: 50,
             },
             fullscreen: false,
+            maximized: false,
         };
         self.new_window(win_popup, override_redirect, data);
         if !override_redirect {
@@ -1335,6 +1341,116 @@ fn fullscreen() {
 }
 
 #[test]
+fn maximized() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let win = Window::new(1);
+    let (_, id) = f.create_toplevel(&comp, win);
+
+    // Add sends exactly one set_maximized request, so the compositor sees Maximized once.
+    f.satellite.set_maximized(win, SetState::Add);
+    f.run();
+    f.run();
+
+    let data = f.testwl.get_surface_data(id).unwrap();
+    let count = data
+        .toplevel()
+        .states
+        .iter()
+        .filter(|s| **s == xdg_toplevel::State::Maximized)
+        .count();
+    assert_eq!(count, 1, "states: {:?}", data.toplevel().states);
+    assert!(f.connection().window(win).maximized);
+
+    f.satellite.set_maximized(win, SetState::Remove);
+    f.run();
+    f.run();
+
+    let data = f.testwl.get_surface_data(id).unwrap();
+    assert!(
+        !data
+            .toplevel()
+            .states
+            .contains(&xdg_toplevel::State::Maximized)
+    );
+    assert!(!f.connection().window(win).maximized);
+
+    // Toggle flips based on the maximized state the compositor last configured.
+    f.satellite.set_maximized(win, SetState::Toggle);
+    f.run();
+    f.run();
+
+    let data = f.testwl.get_surface_data(id).unwrap();
+    assert!(
+        data.toplevel()
+            .states
+            .contains(&xdg_toplevel::State::Maximized)
+    );
+    assert!(f.connection().window(win).maximized);
+
+    f.satellite.set_maximized(win, SetState::Toggle);
+    f.run();
+    f.run();
+
+    let data = f.testwl.get_surface_data(id).unwrap();
+    assert!(
+        !data
+            .toplevel()
+            .states
+            .contains(&xdg_toplevel::State::Maximized)
+    );
+    assert!(!f.connection().window(win).maximized);
+}
+
+#[test]
+fn configure_updates_net_wm_state() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let win = Window::new(1);
+    let (_, id) = f.create_toplevel(&comp, win);
+
+    f.testwl
+        .configure_toplevel(id, 100, 100, vec![xdg_toplevel::State::Maximized]);
+    f.run();
+    let data = f.connection().window(win);
+    assert!(data.maximized);
+    assert!(!data.fullscreen);
+
+    // Both states active at once must be reported together.
+    f.testwl.configure_toplevel(
+        id,
+        100,
+        100,
+        vec![
+            xdg_toplevel::State::Fullscreen,
+            xdg_toplevel::State::Maximized,
+        ],
+    );
+    f.run();
+    let data = f.connection().window(win);
+    assert!(data.maximized);
+    assert!(data.fullscreen);
+
+    f.testwl.configure_toplevel(id, 100, 100, vec![]);
+    f.run();
+    let data = f.connection().window(win);
+    assert!(!data.maximized);
+    assert!(!data.fullscreen);
+}
+
+#[test]
+fn minimize() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let win = Window::new(1);
+    let (_, id) = f.create_toplevel(&comp, win);
+
+    f.satellite.set_minimized(win);
+    f.run();
+    f.run();
+
+    let data = f.testwl.get_surface_data(id).unwrap();
+    assert_eq!(data.toplevel().minimize_requests, 1);
+}
+
+#[test]
 fn window_title_and_class() {
     let (mut f, comp) = TestFixture::new_with_compositor();
     let win = Window::new(1);
@@ -1391,6 +1507,7 @@ fn window_group_properties() {
             ..Default::default()
         },
         fullscreen: false,
+        maximized: false,
     };
 
     let (_, surface) = comp.create_surface();
@@ -1430,6 +1547,7 @@ fn splash_window_fixed_size() {
         mapped: false,
         dims,
         fullscreen: false,
+        maximized: false,
     };
     f.new_window(splash, false, data);
     f.satellite
@@ -2169,6 +2287,7 @@ fn reconfigure_popup_after_map() {
         mapped: true,
         dims: old_dims,
         fullscreen: false,
+        maximized: false,
     };
     f.new_window(popup, true, popup_data);
     f.satellite.map_window(popup);
@@ -2397,6 +2516,7 @@ fn fullscreen_heuristic() {
                 height: 1000,
             },
             fullscreen: false,
+            maximized: false,
         };
         f.new_window(window, override_redirect, data);
         f.map_window(&comp, window, &surface.obj, &buffer);
@@ -2635,6 +2755,7 @@ fn toplevel_size_limits_scaled() {
             ..Default::default()
         },
         fullscreen: false,
+        maximized: false,
     };
     f.new_window(window, false, data);
     f.satellite.set_size_hints(
@@ -2781,6 +2902,7 @@ fn transient_for_toplevel() {
                 ..Default::default()
             },
             fullscreen: false,
+            maximized: false,
         },
     );
 
@@ -2957,6 +3079,7 @@ fn quick_destroy_window_with_serial() {
             height: 50,
         },
         fullscreen: false,
+        maximized: false,
     };
     f.new_window(window, false, data);
     f.satellite.map_window(window);
@@ -3226,6 +3349,7 @@ fn client_side_decorations_no_global() {
             height: 50,
         },
         fullscreen: false,
+        maximized: false,
     };
 
     f.new_window(window, false, data);

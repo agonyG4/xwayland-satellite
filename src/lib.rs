@@ -18,7 +18,7 @@ pub trait XConnection: Sized + 'static {
     type X11Selection: X11Selection;
 
     fn set_window_dims(&mut self, window: x::Window, dims: PendingSurfaceState) -> bool;
-    fn set_fullscreen(&mut self, window: x::Window, fullscreen: bool);
+    fn set_net_wm_state(&mut self, window: x::Window, fullscreen: bool, maximized: bool);
     fn focus_window(&mut self, window: x::Window, output_name: Option<String>);
     fn send_take_focus(&mut self, window: x::Window);
     fn close_window(&mut self, window: x::Window);
