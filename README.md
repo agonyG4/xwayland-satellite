@@ -87,6 +87,12 @@ geometry; movement and resizing within that output are supported. Moving an
 already mapped notification to another output is not supported. Without
 layer-shell, notifications retain the xdg-toplevel fallback.
 
+Steam Desktop notifications also use this role when the `WM_CLASS` class
+component is `steam` (case-insensitive) and the selected window name matches
+`notificationtoasts_<digits>_desktop`. The selected name prefers
+`_NET_WM_NAME` over `WM_NAME`. Other Steam windows, including popup menus without
+that exact title pattern, keep their normal role.
+
 ## Troubleshooting
 
 Need help troubleshooting, or have some other general question? [Ask on GitHub Discussions.](https://github.com/Supreeeme/xwayland-satellite/discussions)

@@ -659,6 +659,7 @@ impl XState {
         if title.is_none() {
             title = self.get_wm_name(window)?;
         }
+        let wm_name = title.as_ref().map(|name| name.name().to_owned());
         if let Some(name) = title {
             server_state.set_win_title(window, name);
         }
@@ -700,6 +701,7 @@ impl XState {
             has_transient_for: transient_for.is_some(),
             window_types,
             motif_wm_hints,
+            wm_name,
             wm_class,
             wm_normal_hints: size_hints,
         };
@@ -1189,11 +1191,16 @@ struct WindowRoleHeuristics {
     has_transient_for: bool,
     window_types: Vec<x::Atom>,
     motif_wm_hints: Option<motif::Hints>,
+    wm_name: Option<String>,
     wm_class: Option<String>,
     wm_normal_hints: Option<WmNormalHints>,
 }
 impl WindowRoleHeuristics {
     fn guess_window_role(&self, window_atoms: &WindowTypes) -> WindowRole {
+        if self.is_steam_desktop_notification() {
+            return WindowRole::Notification;
+        }
+
         if self.window_types.contains(&window_atoms.notification) {
             return WindowRole::Notification;
         }
@@ -1268,10 +1275,32 @@ impl WindowRoleHeuristics {
         WindowRole::Toplevel
     }
 
+    fn is_steam_desktop_notification(&self) -> bool {
+        if !self
+            .wm_class
+            .as_deref()
+            .is_some_and(|class| class.eq_ignore_ascii_case("steam"))
+        {
+            return false;
+        }
+
+        let Some(window_name) = self.wm_name.as_deref() else {
+            return false;
+        };
+        let Some(id) = window_name
+            .strip_prefix("notificationtoasts_")
+            .and_then(|name| name.strip_suffix("_desktop"))
+        else {
+            return false;
+        };
+
+        !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit())
+    }
+
     fn log(&self, connection: &xcb::Connection) -> String {
         format!(
             "override_redirect: {}, has_transient_for: {}, window_types: {:?}, \
-            motif_wm_hints: {:?}, wm_class: {:?}, wm_normal_hints: {:?}",
+            motif_wm_hints: {:?}, wm_name: {:?}, wm_class: {:?}, wm_normal_hints: {:?}",
             self.override_redirect,
             self.has_transient_for,
             self.window_types
@@ -1279,6 +1308,7 @@ impl WindowRoleHeuristics {
                 .map(|t| get_atom_name(connection, *t))
                 .collect::<Vec<_>>(),
             self.motif_wm_hints,
+            self.wm_name,
             self.wm_class,
             self.wm_normal_hints,
         )

@@ -368,6 +368,8 @@ xcb::atoms_struct! {
         win_type_utility => b"_NET_WM_WINDOW_TYPE_UTILITY",
         win_type_dnd => b"_NET_WM_WINDOW_TYPE_DND",
         win_type_combo => b"_NET_WM_WINDOW_TYPE_COMBO",
+        net_wm_name => b"_NET_WM_NAME",
+        utf8_string => b"UTF8_STRING",
         motif_wm_hints => b"_MOTIF_WM_HINTS" only_if_exists = false,
         wm_hints => b"WM_HINTS",
         mime1 => b"text/plain" only_if_exists = false,
@@ -485,6 +487,23 @@ impl Connection {
     fn map_window(&self, window: x::Window) {
         self.send_and_check_request(&x::MapWindow { window })
             .unwrap();
+    }
+
+    fn paint_window(&self, window: x::Window, width: u16, height: u16) {
+        self.send_and_check_request(&x::ChangeWindowAttributes {
+            window,
+            value_list: &[x::Cw::BackPixel(0x00ff_ffff)],
+        })
+        .unwrap();
+        self.send_and_check_request(&x::ClearArea {
+            exposures: false,
+            window,
+            x: 0,
+            y: 0,
+            width,
+            height,
+        })
+        .unwrap();
     }
 
     #[track_caller]
@@ -775,6 +794,182 @@ fn dispatch_already_queued_request() {
             .title
             .as_deref(),
         Some("queued")
+    );
+}
+
+#[test]
+fn steam_toast_uses_layer_shell_and_steam_menu_remains_popup() {
+    let mut f = Fixture::new_preset(|testwl| testwl.enable_layer_shell());
+    let mut connection = Connection::new(&f.display);
+    let output = f.create_output(0, 0);
+
+    let parent = connection.new_window(connection.root, 0, 0, 400, 300, false);
+    connection.set_property(
+        parent,
+        x::ATOM_STRING,
+        x::ATOM_WM_CLASS,
+        &[
+            c"steamwebhelper".to_bytes_with_nul(),
+            c"steam".to_bytes_with_nul(),
+        ]
+        .concat(),
+    );
+    connection.set_property(
+        parent,
+        x::ATOM_STRING,
+        x::ATOM_WM_NAME,
+        c"Steam Client".to_bytes(),
+    );
+    let parent_surface = f.map_as_toplevel(&mut connection, parent);
+    assert_eq!(f.testwl.get_focused(), Some(parent_surface));
+
+    let toast = connection.new_window(connection.root, 10, 10, 280, 70, true);
+    connection.set_property(
+        toast,
+        x::ATOM_STRING,
+        x::ATOM_WM_CLASS,
+        &[
+            c"steamwebhelper".to_bytes_with_nul(),
+            c"steam".to_bytes_with_nul(),
+        ]
+        .concat(),
+    );
+    connection.set_property(
+        toast,
+        x::ATOM_ATOM,
+        connection.atoms.win_type,
+        &[connection.atoms.win_type_popup_menu],
+    );
+    connection.set_property(
+        toast,
+        connection.atoms.utf8_string,
+        connection.atoms.net_wm_name,
+        b"notificationtoasts_12_desktop",
+    );
+    connection.map_window(toast);
+    connection.paint_window(toast, 280, 70);
+    f.wait_and_dispatch();
+
+    let toast_surface = f
+        .testwl
+        .last_created_surface_id()
+        .expect("No Steam notification surface created");
+    let data = f.testwl.get_surface_data(toast_surface).unwrap();
+    let Some(testwl::SurfaceRole::Notification(notification)) = &data.role else {
+        panic!(
+            "Steam notification did not become layer shell: {:?}",
+            data.role
+        );
+    };
+    assert_eq!(
+        notification.output.as_ref().map(Resource::id),
+        Some(output.id())
+    );
+    assert_eq!(
+        notification.keyboard_interactivity,
+        testwl::KEYBOARD_INTERACTIVITY_NONE
+    );
+    assert!(
+        data.buffer.is_none(),
+        "buffer attached before layer configure"
+    );
+    assert_eq!(f.testwl.get_focused(), Some(parent_surface));
+
+    f.testwl.configure_notification(toast_surface, 280, 70);
+    f.wait_and_dispatch();
+    let data = f.testwl.get_surface_data(toast_surface).unwrap();
+    let Some(testwl::SurfaceRole::Notification(notification)) = &data.role else {
+        panic!("Steam notification layer role was lost after configure");
+    };
+    assert!(!notification.acked_configures.is_empty());
+    assert!(
+        data.buffer.is_some(),
+        "painted X window buffer not attached after layer configure"
+    );
+    assert_eq!(f.testwl.get_focused(), Some(parent_surface));
+
+    // Steam menus share WM_CLASS and override_redirect but lack the toast title.
+    let menu = connection.new_window(connection.root, 40, 50, 120, 80, true);
+    connection.set_property(
+        menu,
+        x::ATOM_STRING,
+        x::ATOM_WM_CLASS,
+        &[
+            c"steamwebhelper".to_bytes_with_nul(),
+            c"steam".to_bytes_with_nul(),
+        ]
+        .concat(),
+    );
+    connection.set_property(
+        menu,
+        x::ATOM_ATOM,
+        connection.atoms.win_type,
+        &[connection.atoms.win_type_popup_menu],
+    );
+    connection.map_window(menu);
+    f.wait_and_dispatch();
+    let menu_surface = f
+        .testwl
+        .last_created_surface_id()
+        .expect("No Steam menu surface created");
+    assert!(
+        matches!(
+            f.testwl.get_surface_data(menu_surface).unwrap().role,
+            Some(testwl::SurfaceRole::Popup(_))
+        ),
+        "Steam menu lost its popup role: {:?}",
+        f.testwl.get_surface_data(menu_surface).unwrap().role
+    );
+    f.testwl.configure_popup(menu_surface);
+    f.wait_and_dispatch();
+}
+
+#[test]
+fn steam_notification_wm_name_fallback_maps_popup_menu_window_to_layer_shell() {
+    let mut f = Fixture::new_preset(|testwl| testwl.enable_layer_shell());
+    let connection = Connection::new(&f.display);
+    let output = f.create_output(0, 0);
+
+    let toast = connection.new_window(connection.root, 10, 10, 280, 70, true);
+    connection.set_property(
+        toast,
+        x::ATOM_STRING,
+        x::ATOM_WM_CLASS,
+        &[
+            c"steamwebhelper".to_bytes_with_nul(),
+            c"steam".to_bytes_with_nul(),
+        ]
+        .concat(),
+    );
+    connection.set_property(
+        toast,
+        x::ATOM_ATOM,
+        connection.atoms.win_type,
+        &[connection.atoms.win_type_popup_menu],
+    );
+    connection.set_property(
+        toast,
+        x::ATOM_STRING,
+        x::ATOM_WM_NAME,
+        c"notificationtoasts_7_desktop".to_bytes(),
+    );
+    connection.map_window(toast);
+    f.wait_and_dispatch();
+
+    let surface = f
+        .testwl
+        .last_created_surface_id()
+        .expect("No Steam WM_NAME notification surface created");
+    let data = f.testwl.get_surface_data(surface).unwrap();
+    let Some(testwl::SurfaceRole::Notification(notification)) = &data.role else {
+        panic!(
+            "WM_NAME Steam notification did not become layer shell: {:?}",
+            data.role
+        );
+    };
+    assert_eq!(
+        notification.output.as_ref().map(Resource::id),
+        Some(output.id())
     );
 }
 

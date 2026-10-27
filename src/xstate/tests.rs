@@ -137,6 +137,98 @@ mod window_role_heuristics {
         assert_eq!(win.guess_window_role(&win_types), WindowRole::Notification);
     }
 
+    #[test]
+    fn steam_notification_title_precedes_override_redirect_and_popup_menu_type() {
+        let win_types = WindowTypes::new();
+        let win = WindowRoleHeuristics {
+            override_redirect: true,
+            window_types: vec![win_types.popup_menu],
+            wm_name: Some("notificationtoasts_12_desktop".into()),
+            wm_class: Some("StEaM".into()),
+            ..Default::default()
+        };
+
+        assert_eq!(win.guess_window_role(&win_types), WindowRole::Notification);
+    }
+
+    #[test]
+    fn steam_popup_menu_without_notification_title_remains_popup() {
+        let win_types = WindowTypes::new();
+        let win = WindowRoleHeuristics {
+            override_redirect: true,
+            window_types: vec![win_types.popup_menu],
+            wm_class: Some("steam".into()),
+            ..Default::default()
+        };
+
+        assert_eq!(win.guess_window_role(&win_types), WindowRole::Popup);
+    }
+
+    #[test]
+    fn generic_steam_title_remains_toplevel() {
+        let win_types = WindowTypes::new();
+        let win = WindowRoleHeuristics {
+            window_types: vec![win_types.normal],
+            wm_name: Some("Steam".into()),
+            wm_class: Some("steam".into()),
+            ..Default::default()
+        };
+
+        assert_eq!(win.guess_window_role(&win_types), WindowRole::Toplevel);
+    }
+
+    #[test]
+    fn notification_title_with_non_ascii_digits_is_not_steam_toast() {
+        let win_types = WindowTypes::new();
+        let win = WindowRoleHeuristics {
+            window_types: vec![win_types.normal],
+            wm_name: Some("notificationtoasts_١_desktop".into()),
+            wm_class: Some("steam".into()),
+            ..Default::default()
+        };
+
+        assert_eq!(win.guess_window_role(&win_types), WindowRole::Toplevel);
+    }
+
+    #[test]
+    fn steam_in_game_notification_title_remains_toplevel() {
+        let win_types = WindowTypes::new();
+        let win = WindowRoleHeuristics {
+            window_types: vec![win_types.normal],
+            wm_name: Some("notificationtoasts_12345_ingame".into()),
+            wm_class: Some("steam".into()),
+            ..Default::default()
+        };
+
+        assert_eq!(win.guess_window_role(&win_types), WindowRole::Toplevel);
+    }
+
+    #[test]
+    fn steam_notification_title_with_empty_id_remains_toplevel() {
+        let win_types = WindowTypes::new();
+        let win = WindowRoleHeuristics {
+            window_types: vec![win_types.normal],
+            wm_name: Some("notificationtoasts__desktop".into()),
+            wm_class: Some("steam".into()),
+            ..Default::default()
+        };
+
+        assert_eq!(win.guess_window_role(&win_types), WindowRole::Toplevel);
+    }
+
+    #[test]
+    fn notification_title_from_another_application_is_not_steam_toast() {
+        let win_types = WindowTypes::new();
+        let win = WindowRoleHeuristics {
+            window_types: vec![win_types.normal],
+            wm_name: Some("notificationtoasts_12_desktop".into()),
+            wm_class: Some("steamwebhelper".into()),
+            ..Default::default()
+        };
+
+        assert_eq!(win.guess_window_role(&win_types), WindowRole::Toplevel);
+    }
+
     // https://github.com/Supreeeme/xwayland-satellite/issues/110
     // Popup because _MOTIF_WM_HINTS indicates user cannot interact which the window
     #[test]
@@ -262,6 +354,7 @@ mod window_role_heuristics {
             has_transient_for: true,
             motif_wm_hints: Some(motif::Hints::from([0x2_u32, 1, 0, 0, 0].as_slice())),
             window_types: vec![win_types.utility, win_types.normal],
+            wm_name: None,
             wm_class: Some("wechat".into()),
             wm_normal_hints: Some(wm_normal_hints.into()),
         };
@@ -284,6 +377,7 @@ mod window_role_heuristics {
             override_redirect: true,
             window_types: vec![win_types.utility],
             motif_wm_hints: Some(motif::Hints::from([0x2_u32, 0, 0, 0, 0].as_slice())),
+            wm_name: None,
             wm_class: Some("Godot".into()),
         };
         assert_eq!(win.guess_window_role(&win_types), WindowRole::Popup);
@@ -378,6 +472,7 @@ mod window_role_heuristics {
             has_transient_for: false,
             motif_wm_hints: Some(motif::Hints::from([0x2_u32, 0, 0, 0, 0].as_slice())),
             window_types: vec![win_types.utility],
+            wm_name: None,
             wm_class: Some("steamwebhelper".into()),
             wm_normal_hints: Some(wm_normal_hints.into()),
         };
