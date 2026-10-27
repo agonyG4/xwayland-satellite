@@ -977,6 +977,7 @@ xcb::atoms_struct! {
         utility => b"_NET_WM_WINDOW_TYPE_UTILITY" only_if_exists = false,
         tooltip => b"_NET_WM_WINDOW_TYPE_TOOLTIP" only_if_exists = false,
         combo => b"_NET_WM_WINDOW_TYPE_COMBO" only_if_exists = false,
+        notification => b"_NET_WM_WINDOW_TYPE_NOTIFICATION" only_if_exists = false,
     }
 }
 
@@ -1162,6 +1163,7 @@ pub enum WindowRole {
     #[default]
     Toplevel,
     Popup,
+    Notification,
     /// A special type of toplevel which is constrained to a fixed size
     /// Commonly the window which displays while the main application is starting up
     Splash,
@@ -1192,6 +1194,10 @@ struct WindowRoleHeuristics {
 }
 impl WindowRoleHeuristics {
     fn guess_window_role(&self, window_atoms: &WindowTypes) -> WindowRole {
+        if self.window_types.contains(&window_atoms.notification) {
+            return WindowRole::Notification;
+        }
+
         if self.override_redirect {
             return WindowRole::Popup;
         }

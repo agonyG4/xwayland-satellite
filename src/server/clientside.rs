@@ -88,6 +88,9 @@ use wayland_protocols::{
         },
     },
 };
+use wayland_protocols_wlr::layer_shell::v1::client::{
+    zwlr_layer_shell_v1::ZwlrLayerShellV1, zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
+};
 use wayland_server::protocol as server;
 use wl_drm::client::wl_drm::WlDrm;
 use xcb::x;
@@ -182,6 +185,7 @@ delegate_noop!(MyWorld: ignore ZwpLinuxDmabufV1);
 delegate_noop!(MyWorld: ZwpRelativePointerManagerV1);
 delegate_noop!(MyWorld: ignore dmabuf::zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1);
 delegate_noop!(MyWorld: XdgPositioner);
+delegate_noop!(MyWorld: ZwlrLayerShellV1);
 delegate_noop!(MyWorld: WlShmPool);
 delegate_noop!(MyWorld: WpViewporter);
 delegate_noop!(MyWorld: WpViewport);
@@ -303,6 +307,25 @@ push_events!(ZwpConfinedPointerV1);
 push_events!(ZwpLockedPointerV1);
 push_events!(WpFractionalScaleV1);
 push_events!(ZxdgToplevelDecorationV1);
+
+impl Dispatch<ZwlrLayerSurfaceV1, Entity> for MyWorld {
+    fn event(
+        state: &mut Self,
+        surface: &ZwlrLayerSurfaceV1,
+        event: <ZwlrLayerSurfaceV1 as Proxy>::Event,
+        key: &Entity,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        state.events.push((
+            *key,
+            ObjectEvent::Surface(super::event::SurfaceEvents::LayerSurface {
+                id: surface.id(),
+                event,
+            }),
+        ));
+    }
+}
 
 pub(crate) struct LateInitObjectKey<P: Proxy> {
     key: OnceLock<Entity>,

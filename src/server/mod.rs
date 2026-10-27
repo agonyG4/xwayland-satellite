@@ -64,6 +64,13 @@ use wayland_protocols::{
     },
     xwayland::shell::v1::server::xwayland_shell_v1::XwaylandShellV1,
 };
+use wayland_protocols_wlr::layer_shell::v1::client::{
+    zwlr_layer_shell_v1::{Layer as LayerShellLayer, ZwlrLayerShellV1},
+    zwlr_layer_surface_v1::{
+        Anchor as LayerAnchor, KeyboardInteractivity as LayerKeyboardInteractivity,
+        ZwlrLayerSurfaceV1,
+    },
+};
 use wayland_server::protocol::wl_seat::WlSeat;
 use wayland_server::{
     Client, DisplayHandle, Resource, WEnum,
@@ -192,6 +199,7 @@ struct SurfaceSerial([u32; 2]);
 enum SurfaceRole {
     Toplevel(Option<ToplevelData>),
     Popup(Option<PopupData>),
+    Notification(Option<NotificationData>),
 }
 
 impl SurfaceRole {
@@ -199,6 +207,7 @@ impl SurfaceRole {
         match self {
             SurfaceRole::Toplevel(t) => t.as_ref().map(|t| &t.xdg),
             SurfaceRole::Popup(p) => p.as_ref().map(|p| &p.xdg),
+            SurfaceRole::Notification(_) => None,
         }
     }
 
@@ -206,6 +215,14 @@ impl SurfaceRole {
         match self {
             SurfaceRole::Toplevel(t) => t.as_mut().map(|t| &mut t.xdg),
             SurfaceRole::Popup(p) => p.as_mut().map(|p| &mut p.xdg),
+            SurfaceRole::Notification(_) => None,
+        }
+    }
+
+    fn configured(&self) -> bool {
+        match self {
+            SurfaceRole::Notification(Some(data)) => data.configured,
+            _ => self.xdg().is_none_or(|xdg| xdg.configured),
         }
     }
 
@@ -223,6 +240,7 @@ impl SurfaceRole {
                 p.popup.destroy();
                 p.xdg.surface.destroy();
             }
+            SurfaceRole::Notification(Some(data)) => data.layer_surface.destroy(),
             _ => {}
         }
     }
@@ -249,6 +267,38 @@ struct PopupData {
     popup: XdgPopup,
     positioner: XdgPositioner,
     xdg: XdgSurfaceData,
+}
+
+#[derive(Debug)]
+struct NotificationData {
+    layer_surface: ZwlrLayerSurfaceV1,
+    configured: bool,
+    output: Entity,
+    output_x: i32,
+    output_y: i32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NotificationLayerGeometry {
+    width: u32,
+    height: u32,
+    top: i32,
+    left: i32,
+}
+
+fn notification_layer_geometry(
+    window: WindowDims,
+    output_x: i32,
+    output_y: i32,
+    scale: f64,
+) -> NotificationLayerGeometry {
+    let scale = scale.max(f64::EPSILON);
+    NotificationLayerGeometry {
+        width: ((window.width as f64 / scale).ceil() as u32).max(1),
+        height: ((window.height as f64 / scale).ceil() as u32).max(1),
+        top: ((window.y as f64 - output_y as f64) / scale).round() as i32,
+        left: ((window.x as f64 - output_x as f64) / scale).round() as i32,
+    }
 }
 
 trait Event {
@@ -478,6 +528,7 @@ pub struct InnerServerState<S: X11Selection> {
     last_hovered: Option<x::Window>,
 
     xdg_wm_base: XdgWmBase,
+    layer_shell: Option<ZwlrLayerShellV1>,
     compositor: client::wl_compositor::WlCompositor,
     subcompositor: WlSubcompositor,
     shm: client::wl_shm::WlShm,
@@ -550,6 +601,13 @@ impl<S: X11Selection> ServerState<NoConnection<S>> {
             })
             .ok();
 
+        let layer_shell = global_list
+            .bind::<ZwlrLayerShellV1, _, _>(&qh, 1..=4, ())
+            .inspect_err(|e| {
+                debug!("Could not bind wlr-layer-shell ({e}); notification windows will use xdg toplevels.")
+            })
+            .ok();
+
         let decoration_manager = global_list
             .bind::<ZxdgDecorationManagerV1, _, _>(&qh, 1..=1, ())
             .ok();
@@ -579,6 +637,7 @@ impl<S: X11Selection> ServerState<NoConnection<S>> {
             last_focused_toplevel: None,
             last_hovered: None,
             xdg_wm_base,
+            layer_shell,
             compositor,
             subcompositor,
             shm,
@@ -685,6 +744,7 @@ impl<C: XConnection> ServerState<C> {
                     &mut self.connection,
                 );
             }
+            self.inner.refresh_notification_origins();
             self.global_offset_updated = false;
         }
 
@@ -821,6 +881,62 @@ impl<C: XConnection> ServerState<C> {
 impl<S: X11Selection + 'static> InnerServerState<S> {
     pub fn clientside_fd(&self) -> BorrowedFd<'_> {
         self.queue.as_fd()
+    }
+
+    fn refresh_notification_origins(&mut self) {
+        let global_x = self.global_output_offset.x.value;
+        let global_y = self.global_output_offset.y.value;
+        let output_origins = self
+            .world
+            .query::<&OutputDimensions>()
+            .iter()
+            .map(|(entity, dimensions)| {
+                (entity, (dimensions.x - global_x, dimensions.y - global_y))
+            })
+            .collect::<HashMap<_, _>>();
+        let notifications = self
+            .world
+            .query::<&SurfaceRole>()
+            .iter()
+            .filter_map(|(entity, role)| match role {
+                SurfaceRole::Notification(Some(data)) => {
+                    Some((entity, data.output, data.output_x, data.output_y))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+
+        for (entity, output, old_x, old_y) in notifications {
+            let Some(&(output_x, output_y)) = output_origins.get(&output) else {
+                continue;
+            };
+            if (output_x, output_y) == (old_x, old_y) {
+                continue;
+            }
+            let Ok((role, window, scale, surface)) = self.world.query_one_mut::<(
+                &mut SurfaceRole,
+                &mut WindowData,
+                &SurfaceScaleFactor,
+                &client::wl_surface::WlSurface,
+            )>(entity) else {
+                continue;
+            };
+            let SurfaceRole::Notification(Some(data)) = role else {
+                continue;
+            };
+            data.output_x = output_x;
+            data.output_y = output_y;
+            window.output_offset = WindowOutputOffset {
+                x: output_x,
+                y: output_y,
+            };
+            let geometry =
+                notification_layer_geometry(window.attrs.dims, output_x, output_y, scale.0);
+            data.layer_surface.set_size(geometry.width, geometry.height);
+            data.layer_surface
+                .set_margin(geometry.top, 0, 0, geometry.left);
+            surface.commit();
+        }
     }
 
     fn handle_globals(&mut self) {
@@ -1080,7 +1196,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             return true;
         };
 
-        !win.mapped || win.attrs.role.is_popup()
+        !win.mapped || win.attrs.role.is_popup() || win.attrs.role == WindowRole::Notification
     }
 
     pub fn reconfigure_window(&mut self, event: x::ConfigureNotifyEvent) {
@@ -1103,7 +1219,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         };
         if dims == win.attrs.dims {
             return;
-        } else if win.attrs.role.is_popup() {
+        } else if win.attrs.role.is_popup() || win.attrs.role == WindowRole::Notification {
             win.attrs.dims = dims;
         }
 
@@ -1114,7 +1230,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             return;
         }
 
-        if self.xdg_wm_base.version() < 3 {
+        if self.xdg_wm_base.version() < 3 && win.attrs.role != WindowRole::Notification {
             return;
         }
 
@@ -1138,6 +1254,12 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             SurfaceRole::Toplevel(Some(_)) => {
                 win.attrs.dims.width = dims.width;
                 win.attrs.dims.height = dims.height;
+                drop(query);
+                drop(win);
+                update_surface_viewport(&self.world, self.world.query_one(data.entity()).unwrap());
+            }
+            SurfaceRole::Notification(Some(_)) => {
+                win.attrs.dims = dims;
                 drop(query);
                 drop(win);
                 update_surface_viewport(&self.world, self.world.query_one(data.entity()).unwrap());
@@ -1433,29 +1555,138 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
 
     /// Creates the appropriate xdg role (toplevel or popup) for the given window.
     /// Returns `true` if the created window is a toplevel.
+    fn notification_output(
+        &self,
+        window: WindowDims,
+    ) -> Option<(
+        Entity,
+        client::wl_output::WlOutput,
+        f64,
+        i32,
+        i32,
+        NotificationLayerGeometry,
+    )> {
+        let global_x = self.global_output_offset.x.value;
+        let global_y = self.global_output_offset.y.value;
+        self.world
+            .query::<(
+                &client::wl_output::WlOutput,
+                &OutputDimensions,
+                &OutputScaleFactor,
+            )>()
+            .iter()
+            .filter(|(_, (_, dimensions, _))| dimensions.width > 0 && dimensions.height > 0)
+            .min_by_key(|(_, (_, dimensions, _))| {
+                let output_x = dimensions.x - global_x;
+                let output_y = dimensions.y - global_y;
+                let dx = if i32::from(window.x) < output_x {
+                    output_x - i32::from(window.x)
+                } else if i32::from(window.x) >= output_x + dimensions.width {
+                    i32::from(window.x) - (output_x + dimensions.width - 1)
+                } else {
+                    0
+                };
+                let dy = if i32::from(window.y) < output_y {
+                    output_y - i32::from(window.y)
+                } else if i32::from(window.y) >= output_y + dimensions.height {
+                    i32::from(window.y) - (output_y + dimensions.height - 1)
+                } else {
+                    0
+                };
+                i64::from(dx) * i64::from(dx) + i64::from(dy) * i64::from(dy)
+            })
+            .map(|(entity, (output, dimensions, scale))| {
+                (
+                    entity,
+                    output.clone(),
+                    scale.get(),
+                    dimensions.x - global_x,
+                    dimensions.y - global_y,
+                    notification_layer_geometry(
+                        window,
+                        dimensions.x - global_x,
+                        dimensions.y - global_y,
+                        scale.get(),
+                    ),
+                )
+            })
+    }
+
     fn create_role_window(&mut self, window: x::Window, entity: Entity) -> bool {
-        let xdg_surface;
         let mut popup_for = None;
         let mut fullscreen = false;
-        let splash;
-
-        {
+        let (surface, role_kind, dims) = {
             let data = self.world.entity(entity).unwrap();
-            let surface = data.get::<&client::wl_surface::WlSurface>().unwrap();
-            surface.attach(None, 0, 0);
-            surface.commit();
-
-            xdg_surface = self.xdg_wm_base.get_xdg_surface(&surface, &self.qh, entity);
-
+            let surface_ref = data.get::<&client::wl_surface::WlSurface>().unwrap();
+            let surface = (*surface_ref).clone();
+            drop(surface_ref);
             let window_data = data.get::<&WindowData>().unwrap();
-            if window_data.attrs.role.is_popup() {
+            let role_kind = window_data.attrs.role;
+            let dims = window_data.attrs.dims;
+            if role_kind.is_popup() {
                 popup_for = self.last_hovered.or(self.last_focused_toplevel);
             }
-            splash = window_data.attrs.role == WindowRole::Splash;
+            drop(window_data);
+            (surface, role_kind, dims)
+        };
 
-            let (width, height) = (window_data.attrs.dims.width, window_data.attrs.dims.height);
+        let notification_output = if role_kind == WindowRole::Notification {
+            self.layer_shell
+                .as_ref()
+                .and_then(|_| self.notification_output(dims))
+        } else {
+            None
+        };
+
+        if let Some((output_entity, output, scale, output_x, output_y, geometry)) =
+            notification_output
+        {
+            let layer_shell = self.layer_shell.as_ref().unwrap();
+            let layer_surface = layer_shell.get_layer_surface(
+                &surface,
+                Some(&output),
+                LayerShellLayer::Overlay,
+                "xwayland-satellite-notification".to_string(),
+                &self.qh,
+                entity,
+            );
+            layer_surface.set_size(geometry.width, geometry.height);
+            layer_surface.set_anchor(LayerAnchor::Top | LayerAnchor::Left);
+            layer_surface.set_exclusive_zone(-1);
+            layer_surface.set_margin(geometry.top, 0, 0, geometry.left);
+            layer_surface.set_keyboard_interactivity(LayerKeyboardInteractivity::None);
+            surface.attach(None, 0, 0);
+            self.world.get::<&mut SurfaceScaleFactor>(entity).unwrap().0 = scale;
+            self.world
+                .get::<&mut WindowData>(entity)
+                .unwrap()
+                .output_offset = WindowOutputOffset {
+                x: output_x,
+                y: output_y,
+            };
+            self.world
+                .insert_one(entity, OnOutput(output_entity))
+                .unwrap();
+            let role = SurfaceRole::Notification(Some(NotificationData {
+                layer_surface,
+                configured: false,
+                output: output_entity,
+                output_x,
+                output_y,
+            }));
+            self.install_surface_role(window, entity, role);
+            return false;
+        }
+
+        surface.attach(None, 0, 0);
+        surface.commit();
+        let xdg_surface = self.xdg_wm_base.get_xdg_surface(&surface, &self.qh, entity);
+        let splash = role_kind == WindowRole::Splash;
+
+        if role_kind != WindowRole::Notification {
             for (_, dimensions) in self.world.query::<&OutputDimensions>().iter() {
-                if dimensions.width == width as i32 && dimensions.height == height as i32 {
+                if dimensions.width == dims.width as i32 && dimensions.height == dims.height as i32
+                {
                     fullscreen = true;
                     popup_for = None;
                     break;
@@ -1468,9 +1699,17 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             (SurfaceRole::Popup(Some(data)), false)
         } else {
             let data = self.create_toplevel(entity, xdg_surface, fullscreen, splash);
-            (SurfaceRole::Toplevel(Some(data)), true)
+            (
+                SurfaceRole::Toplevel(Some(data)),
+                role_kind != WindowRole::Notification,
+            )
         };
 
+        self.install_surface_role(window, entity, role);
+        is_toplevel
+    }
+
+    fn install_surface_role(&mut self, window: x::Window, entity: Entity, role: SurfaceRole) {
         let (surface_role, client) = self
             .world
             .query_one_mut::<(Option<&SurfaceRole>, &client::wl_surface::WlSurface)>(entity)
@@ -1487,8 +1726,6 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
 
         client.commit();
         self.world.insert(entity, (role,)).unwrap();
-
-        is_toplevel
     }
 
     fn create_toplevel(

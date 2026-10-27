@@ -6,6 +6,7 @@ impl WindowTypes {
         Self {
             ty: Atom::new(0x100),
             normal: Atom::new(0x101),
+            notification: Atom::new(0x10b),
             dialog: Atom::new(0x102),
             drag_n_drop: Atom::new(0x103),
             splash: Atom::new(0x104),
@@ -111,6 +112,29 @@ mod window_role_heuristics {
         let win_types = WindowTypes::new();
         let win = WindowRoleHeuristics::default();
         assert_eq!(win.guess_window_role(&win_types), WindowRole::Toplevel);
+    }
+
+    #[test]
+    fn notification_type_takes_priority_over_override_redirect() {
+        let win_types = WindowTypes::new();
+        let win = WindowRoleHeuristics {
+            window_types: vec![win_types.notification],
+            override_redirect: true,
+            ..Default::default()
+        };
+
+        assert_eq!(win.guess_window_role(&win_types), WindowRole::Notification);
+    }
+
+    #[test]
+    fn notification_type_is_notification_without_override_redirect() {
+        let win_types = WindowTypes::new();
+        let win = WindowRoleHeuristics {
+            window_types: vec![win_types.notification],
+            ..Default::default()
+        };
+
+        assert_eq!(win.guess_window_role(&win_types), WindowRole::Notification);
     }
 
     // https://github.com/Supreeeme/xwayland-satellite/issues/110

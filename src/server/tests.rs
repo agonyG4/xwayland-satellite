@@ -70,6 +70,291 @@ use xcb::x::{self, Window};
 
 use xcb::XidNew;
 
+#[test]
+fn notification_layer_geometry_uses_output_relative_coordinates_at_double_scale() {
+    let global_output_offset = (-100, 50);
+    let output_origin = (-100, 50);
+    let geometry = super::notification_layer_geometry(
+        WindowDims {
+            x: 6,
+            y: 26,
+            width: 121,
+            height: 51,
+        },
+        output_origin.0 - global_output_offset.0,
+        output_origin.1 - global_output_offset.1,
+        2.0,
+    );
+
+    assert_eq!(geometry.width, 61);
+    assert_eq!(geometry.height, 26);
+    assert_eq!(geometry.left, 3);
+    assert_eq!(geometry.top, 13);
+}
+
+#[test]
+fn notification_layer_geometry_uses_output_relative_coordinates_at_fractional_scale() {
+    let global_output_offset = (-20, -50);
+    let output_origin = (40, -30);
+    let geometry = super::notification_layer_geometry(
+        WindowDims {
+            x: 91,
+            y: 61,
+            width: 100,
+            height: 45,
+        },
+        output_origin.0 - global_output_offset.0,
+        output_origin.1 - global_output_offset.1,
+        1.5,
+    );
+
+    assert_eq!(geometry.width, 67);
+    assert_eq!(geometry.height, 30);
+    assert_eq!(geometry.left, 21);
+    assert_eq!(geometry.top, 27);
+}
+
+#[test]
+fn notification_layer_surface_waits_for_configure_and_does_not_take_focus() {
+    let mut f = TestFixture::new_pre_connect(|testwl| {
+        testwl.enable_layer_shell();
+        testwl.new_output();
+    });
+    let compositor = f.compositor();
+    let (_first_output_proxy, _first_output) = f.new_output(-100, 50);
+    let (_output_proxy, output) = f.new_output(1100, 50);
+    output.scale(2);
+    output.done();
+    f.run();
+
+    let window = Window::new(1);
+    let dims = WindowDims {
+        x: 1210,
+        y: 26,
+        width: 121,
+        height: 51,
+    };
+    let (buffer, surface) = compositor.create_surface();
+    f.new_window(
+        window,
+        true,
+        WindowData {
+            mapped: true,
+            dims,
+            fullscreen: false,
+            maximized: false,
+        },
+    );
+    f.satellite
+        .set_window_role(window, crate::xstate::WindowRole::Notification);
+    f.map_window(&compositor, window, &surface.obj, &buffer);
+    f.run();
+
+    let surface_id = f.check_new_surface();
+    let surface_data = f.testwl.get_surface_data(surface_id).unwrap();
+    let Some(testwl::SurfaceRole::Notification(notification)) = &surface_data.role else {
+        panic!(
+            "expected a layer-shell notification, got {:?}",
+            surface_data.role
+        );
+    };
+    assert_eq!(notification.layer, testwl::LAYER_OVERLAY);
+    assert_eq!(notification.width, 61);
+    assert_eq!(notification.height, 26);
+    assert_eq!(notification.anchor, testwl::ANCHOR_TOP_LEFT);
+    assert_eq!(notification.exclusive_zone, -1);
+    assert_eq!(notification.margins, (13, 0, 0, 5));
+    assert_eq!(
+        notification.keyboard_interactivity,
+        testwl::KEYBOARD_INTERACTIVITY_NONE
+    );
+    assert_eq!(
+        notification.output.as_ref().map(Resource::id),
+        Some(output.id())
+    );
+    assert!(
+        surface_data.buffer.is_none(),
+        "buffer attached before configure ack"
+    );
+    assert!(notification.acked_configures.is_empty());
+    assert_eq!(f.testwl.get_focused(), None);
+
+    f.testwl.configure_notification(surface_id, 61, 26);
+    f.run();
+
+    let surface_data = f.testwl.get_surface_data(surface_id).unwrap();
+    let Some(testwl::SurfaceRole::Notification(notification)) = &surface_data.role else {
+        panic!("notification layer-shell role was lost");
+    };
+    assert_eq!(notification.acked_configures.len(), 1);
+    assert!(
+        surface_data.buffer.is_some(),
+        "buffer not attached after configure ack"
+    );
+    let viewport = surface_data
+        .viewport
+        .as_ref()
+        .expect("notification surface has no viewport");
+    assert_eq!(viewport.width, 61);
+    assert_eq!(viewport.height, 26);
+    assert_eq!(f.connection().window(window).dims, dims);
+    assert_eq!(f.connection().focused_window, None);
+
+    // Entering the second output after mapping must preserve its normalized origin.
+    f.testwl.move_surface_to_output(surface_id, &output);
+    f.run();
+    let surface_data = f.testwl.get_surface_data(surface_id).unwrap();
+    let Some(testwl::SurfaceRole::Notification(notification)) = &surface_data.role else {
+        panic!("notification layer-shell role was lost after output enter");
+    };
+    assert_eq!(
+        notification.output.as_ref().map(Resource::id),
+        Some(output.id())
+    );
+    assert_eq!(notification.margins, (13, 0, 0, 5));
+    assert_eq!(f.connection().window(window).dims, dims);
+
+    let resized_dims = WindowDims {
+        x: 1220,
+        y: 36,
+        width: 137,
+        height: 69,
+    };
+    assert!(f.satellite.can_change_position(window));
+    f.reconfigure_window(window, resized_dims, true);
+    f.run();
+    let surface_data = f.testwl.get_surface_data(surface_id).unwrap();
+    let Some(testwl::SurfaceRole::Notification(notification)) = &surface_data.role else {
+        panic!("notification layer-shell role was lost after resize");
+    };
+    assert_eq!((notification.width, notification.height), (69, 35));
+    assert_eq!(notification.margins, (18, 0, 0, 10));
+    let viewport = surface_data.viewport.as_ref().unwrap();
+    assert_eq!((viewport.width, viewport.height), (69, 35));
+    let layer_surface = notification.layer_surface.clone();
+    let entity = f.satellite.windows[&window];
+    assert_eq!(
+        f.satellite
+            .world
+            .entity(entity)
+            .unwrap()
+            .get::<&super::WindowData>()
+            .unwrap()
+            .attrs
+            .dims,
+        resized_dims
+    );
+
+    f.satellite.unmap_window(window);
+    f.run();
+    assert!(!layer_surface.is_alive(), "layer surface survived unmap");
+
+    // Steam reuses notification X windows, so mapping it again gets a fresh Wayland role.
+    surface.obj.destroy();
+    f.run();
+    assert!(f.testwl.get_surface_data(surface_id).is_none());
+
+    let (remap_buffer, remap_surface) = compositor.create_surface();
+    f.map_window(&compositor, window, &remap_surface.obj, &remap_buffer);
+    f.run();
+    let remapped_surface_id = f.check_new_surface();
+    assert_ne!(remapped_surface_id, surface_id);
+    let remapped_data = f.testwl.get_surface_data(remapped_surface_id).unwrap();
+    let Some(testwl::SurfaceRole::Notification(notification)) = &remapped_data.role else {
+        panic!("remapped window did not get a new layer-shell notification role");
+    };
+    assert_eq!(notification.layer, testwl::LAYER_OVERLAY);
+    assert_eq!((notification.width, notification.height), (69, 35));
+    assert_eq!(notification.margins, (18, 0, 0, 10));
+    assert!(notification.acked_configures.is_empty());
+    assert!(remapped_data.buffer.is_none());
+    let remapped_layer_surface = notification.layer_surface.clone();
+
+    f.testwl.configure_notification(remapped_surface_id, 69, 35);
+    f.run();
+    let remapped_data = f.testwl.get_surface_data(remapped_surface_id).unwrap();
+    let Some(testwl::SurfaceRole::Notification(notification)) = &remapped_data.role else {
+        panic!("remapped notification role was lost after configure");
+    };
+    assert_eq!(notification.acked_configures.len(), 1);
+    assert!(remapped_data.buffer.is_some());
+    let remapped_entity = f.satellite.windows[&window];
+    assert_eq!(
+        f.satellite
+            .world
+            .entity(remapped_entity)
+            .unwrap()
+            .get::<&super::WindowData>()
+            .unwrap()
+            .attrs
+            .dims,
+        resized_dims
+    );
+
+    f.satellite.unmap_window(window);
+    f.run();
+    assert!(!remapped_layer_surface.is_alive());
+    f.satellite.destroy_window(window);
+    remap_surface.obj.destroy();
+    f.run();
+    assert!(f.testwl.get_surface_data(remapped_surface_id).is_none());
+}
+
+#[test]
+fn notification_falls_back_to_xdg_toplevel_without_layer_shell() {
+    let (mut f, compositor) = TestFixture::new_with_compositor();
+    let window = Window::new(1);
+    let dims = WindowDims {
+        x: 10,
+        y: 20,
+        width: 120,
+        height: 40,
+    };
+    let (buffer, surface) = compositor.create_surface();
+    f.new_window(
+        window,
+        true,
+        WindowData {
+            mapped: true,
+            dims,
+            fullscreen: false,
+            maximized: false,
+        },
+    );
+    f.satellite
+        .set_window_role(window, crate::xstate::WindowRole::Notification);
+    f.map_window(&compositor, window, &surface.obj, &buffer);
+    f.run();
+
+    let surface_id = f.check_new_surface();
+    let surface_data = f.testwl.get_surface_data(surface_id).unwrap();
+    assert!(
+        matches!(surface_data.role, Some(testwl::SurfaceRole::Toplevel(_))),
+        "notification should retain the xdg toplevel fallback: {:?}",
+        surface_data.role
+    );
+    f.testwl
+        .configure_toplevel(surface_id, 120, 40, vec![xdg_toplevel::State::Activated]);
+    f.run();
+
+    assert!(
+        f.testwl
+            .get_surface_data(surface_id)
+            .unwrap()
+            .buffer
+            .is_some()
+    );
+    assert_eq!(
+        f.connection().window(window).dims,
+        WindowDims {
+            x: 0,
+            y: 0,
+            width: dims.width,
+            height: dims.height,
+        }
+    );
+}
+
 macro_rules! with_optional {
     (
         $( #[$attr:meta] )?

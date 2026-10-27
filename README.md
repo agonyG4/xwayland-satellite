@@ -76,6 +76,16 @@ Additionally, satellite can *optionally* take advantage of the following protoco
 - Primary selection
 - Tablet input
 - Fractional scale
+- Wlr layer-shell - explicit X11 notification windows become output-global overlays
+
+### Notification overlays
+
+With wlr layer-shell available, windows declaring
+`_NET_WM_WINDOW_TYPE_NOTIFICATION` appear above fullscreen applications without
+taking keyboard focus. Their initial output, position and scale come from X11
+geometry; movement and resizing within that output are supported. Moving an
+already mapped notification to another output is not supported. Without
+layer-shell, notifications retain the xdg-toplevel fallback.
 
 ## Troubleshooting
 

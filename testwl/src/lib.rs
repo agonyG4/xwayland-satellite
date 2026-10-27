@@ -60,6 +60,10 @@ use wayland_protocols::{
         },
     },
 };
+use wayland_protocols_wlr::layer_shell::v1::server::{
+    zwlr_layer_shell_v1::{self, ZwlrLayerShellV1},
+    zwlr_layer_surface_v1::{self, ZwlrLayerSurfaceV1},
+};
 use wayland_server::backend::GlobalId;
 use wayland_server::protocol::wl_subcompositor::WlSubcompositor;
 use wayland_server::protocol::wl_subsurface::WlSubsurface;
@@ -123,6 +127,9 @@ impl SurfaceData {
         match self.role.as_ref().expect("Surface missing role") {
             SurfaceRole::Toplevel(t) => &t.xdg,
             SurfaceRole::Popup(p) => &p.xdg,
+            SurfaceRole::Notification(_) => {
+                panic!("notification surface doesn't have an XdgSurface")
+            }
             SurfaceRole::Subsurface(_) => panic!("subsurface doesn't have an XdgSurface"),
             SurfaceRole::Cursor => panic!("cursor surface doesn't have an XdgSurface"),
         }
@@ -137,6 +144,7 @@ impl SurfaceData {
     pub fn popup(&self) -> &Popup {
         match self.role.as_ref().expect("Surface missing role") {
             SurfaceRole::Popup(p) => p,
+            SurfaceRole::Notification(_) => panic!("surface role was not popup"),
             other => panic!("Surface role was not popup: {other:?}"),
         }
     }
@@ -146,8 +154,23 @@ impl SurfaceData {
 pub enum SurfaceRole {
     Toplevel(Toplevel),
     Popup(Popup),
+    Notification(Notification),
     Cursor,
     Subsurface(Subsurface),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Notification {
+    pub layer_surface: ZwlrLayerSurfaceV1,
+    pub output: Option<WlOutput>,
+    pub layer: u32,
+    pub width: u32,
+    pub height: u32,
+    pub anchor: u32,
+    pub exclusive_zone: i32,
+    pub margins: (i32, i32, i32, i32),
+    pub keyboard_interactivity: u32,
+    pub acked_configures: Vec<u32>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -195,6 +218,10 @@ pub struct Vec2f {
     pub x: f64,
     pub y: f64,
 }
+
+pub const LAYER_OVERLAY: u32 = 3;
+pub const ANCHOR_TOP_LEFT: u32 = 5;
+pub const KEYBOARD_INTERACTIVITY_NONE: u32 = 0;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct XdgSurfaceData {
@@ -412,6 +439,22 @@ impl State {
         };
         p.popup.popup_done();
     }
+
+    #[track_caller]
+    fn configure_notification(&mut self, surface_id: SurfaceId, width: u32, height: u32) {
+        let serial = self.configure_serial;
+        let Some(SurfaceRole::Notification(notification)) = self
+            .surfaces
+            .get(&surface_id)
+            .expect("Surface does not exist")
+            .role
+            .as_ref()
+        else {
+            panic!("Surface does not have notification role");
+        };
+        notification.layer_surface.configure(serial, width, height);
+        self.configure_serial += 1;
+    }
 }
 
 macro_rules! simple_global_dispatch {
@@ -438,6 +481,7 @@ pub struct Server {
     state: State,
     client: Option<Client>,
     decorations_global: GlobalId,
+    layer_shell_global: Option<GlobalId>,
 }
 
 pub trait SendDataForMimeFn: FnMut(&str, &mut Server) -> bool {}
@@ -541,7 +585,18 @@ impl Server {
             state: State::default(),
             client: None,
             decorations_global,
+            layer_shell_global: None,
         }
+    }
+
+    /// Advertise the wlroots layer-shell global to subsequently connected clients.
+    pub fn enable_layer_shell(&mut self) {
+        assert!(
+            self.layer_shell_global.is_none(),
+            "Layer shell already enabled"
+        );
+        self.layer_shell_global = Some(self.dh.create_global::<State, ZwlrLayerShellV1, _>(5, ()));
+        self.display.flush_clients().unwrap();
     }
 
     pub fn poll_fd(&mut self) -> BorrowedFd<'_> {
@@ -573,6 +628,12 @@ impl Server {
 
     pub fn last_created_surface_id(&self) -> Option<SurfaceId> {
         self.state.last_surface_id
+    }
+
+    #[track_caller]
+    pub fn configure_notification(&mut self, surface_id: SurfaceId, width: u32, height: u32) {
+        self.state.configure_notification(surface_id, width, height);
+        self.display.flush_clients().unwrap();
     }
 
     pub fn created_surfaces(&self) -> &[SurfaceId] {
@@ -1135,6 +1196,116 @@ impl Dispatch<ZxdgOutputV1, WlOutput> for State {
                 state.outputs.get_mut(output).unwrap().xdg = None;
             }
             other => todo!("unhandled request: {other:?}"),
+        }
+    }
+}
+
+impl GlobalDispatch<ZwlrLayerShellV1, ()> for State {
+    fn bind(
+        _: &mut Self,
+        _: &DisplayHandle,
+        _: &Client,
+        resource: wayland_server::New<ZwlrLayerShellV1>,
+        _: &(),
+        data_init: &mut wayland_server::DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl Dispatch<ZwlrLayerShellV1, ()> for State {
+    fn request(
+        state: &mut Self,
+        _: &Client,
+        _: &ZwlrLayerShellV1,
+        request: <ZwlrLayerShellV1 as Resource>::Request,
+        _: &(),
+        _: &DisplayHandle,
+        data_init: &mut wayland_server::DataInit<'_, Self>,
+    ) {
+        match request {
+            zwlr_layer_shell_v1::Request::GetLayerSurface {
+                id,
+                surface,
+                output,
+                layer,
+                ..
+            } => {
+                let surface_id = SurfaceId::from(&surface);
+                let layer_surface = data_init.init(id, surface_id);
+                let data = state.surfaces.get_mut(&surface_id).unwrap();
+                assert!(
+                    data.role.is_none(),
+                    "layer-shell assigned to an already-roleful surface: {:?}",
+                    data.role
+                );
+                data.role = Some(SurfaceRole::Notification(Notification {
+                    layer_surface,
+                    output,
+                    layer: layer.into(),
+                    width: 0,
+                    height: 0,
+                    anchor: 0,
+                    exclusive_zone: 0,
+                    margins: (0, 0, 0, 0),
+                    keyboard_interactivity: 0,
+                    acked_configures: Vec::new(),
+                }));
+            }
+            zwlr_layer_shell_v1::Request::Destroy => {}
+            other => todo!("unhandled layer shell request {other:?}"),
+        }
+    }
+}
+
+impl Dispatch<ZwlrLayerSurfaceV1, SurfaceId> for State {
+    fn request(
+        state: &mut Self,
+        _: &Client,
+        _: &ZwlrLayerSurfaceV1,
+        request: <ZwlrLayerSurfaceV1 as Resource>::Request,
+        surface_id: &SurfaceId,
+        _: &DisplayHandle,
+        _: &mut wayland_server::DataInit<'_, Self>,
+    ) {
+        let Some(SurfaceRole::Notification(notification)) = state
+            .surfaces
+            .get_mut(surface_id)
+            .and_then(|surface| surface.role.as_mut())
+        else {
+            panic!("Layer surface has no notification data");
+        };
+
+        match request {
+            zwlr_layer_surface_v1::Request::SetSize { width, height } => {
+                notification.width = width;
+                notification.height = height;
+            }
+            zwlr_layer_surface_v1::Request::SetAnchor { anchor } => {
+                notification.anchor = anchor.into();
+            }
+            zwlr_layer_surface_v1::Request::SetExclusiveZone { zone } => {
+                notification.exclusive_zone = zone;
+            }
+            zwlr_layer_surface_v1::Request::SetMargin {
+                top,
+                right,
+                bottom,
+                left,
+            } => notification.margins = (top, right, bottom, left),
+            zwlr_layer_surface_v1::Request::SetKeyboardInteractivity {
+                keyboard_interactivity,
+            } => notification.keyboard_interactivity = keyboard_interactivity.into(),
+            zwlr_layer_surface_v1::Request::AckConfigure { serial } => {
+                notification.acked_configures.push(serial);
+            }
+            zwlr_layer_surface_v1::Request::SetLayer { layer } => {
+                notification.layer = layer.into();
+            }
+            zwlr_layer_surface_v1::Request::Destroy
+            | zwlr_layer_surface_v1::Request::GetPopup { .. }
+            | zwlr_layer_surface_v1::Request::SetExclusiveEdge { .. } => {}
+            other => todo!("unhandled layer surface request {other:?}"),
         }
     }
 }

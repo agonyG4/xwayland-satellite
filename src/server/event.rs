@@ -43,6 +43,7 @@ use wayland_protocols::{
         },
     },
 };
+use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1;
 use wayland_server::protocol::{
     wl_buffer::WlBuffer, wl_keyboard::WlKeyboard, wl_output::WlOutput, wl_pointer::WlPointer,
     wl_seat::WlSeat, wl_touch::WlTouch,
@@ -65,6 +66,10 @@ pub(crate) enum SurfaceEvents {
     XdgSurface(xdg_surface::Event),
     Toplevel(xdg_toplevel::Event),
     Popup(xdg_popup::Event),
+    LayerSurface {
+        id: wayland_client::backend::ObjectId,
+        event: zwlr_layer_surface_v1::Event,
+    },
     FractionalScale(wp_fractional_scale_v1::Event),
     DecorationEvent(zxdg_toplevel_decoration_v1::Event),
 }
@@ -91,6 +96,9 @@ impl Event for SurfaceEvents {
             SurfaceEvents::XdgSurface(event) => Self::xdg_event(event, target, state),
             SurfaceEvents::Toplevel(event) => Self::toplevel_event(event, target, state),
             SurfaceEvents::Popup(event) => Self::popup_event(event, target, state),
+            SurfaceEvents::LayerSurface { id, event } => {
+                Self::layer_surface_event(id, event, target, state)
+            }
             SurfaceEvents::FractionalScale(event) => match event {
                 wp_fractional_scale_v1::Event::PreferredScale { scale } => {
                     let state = state.deref_mut();
@@ -476,19 +484,92 @@ impl SurfaceEvents {
             other => todo!("{other:?}"),
         }
     }
+
+    fn layer_surface_event<C: XConnection>(
+        id: wayland_client::backend::ObjectId,
+        event: zwlr_layer_surface_v1::Event,
+        target: Entity,
+        state: &mut ServerState<C>,
+    ) {
+        let Ok(data) = state.inner.world.entity(target) else {
+            return;
+        };
+        match event {
+            zwlr_layer_surface_v1::Event::Configure { serial, .. } => {
+                let Some(mut role) = data.get::<&mut SurfaceRole>() else {
+                    return;
+                };
+                let SurfaceRole::Notification(Some(notification)) = &mut *role else {
+                    return;
+                };
+                if notification.layer_surface.id() != id {
+                    return;
+                }
+                notification.layer_surface.ack_configure(serial);
+                notification.configured = true;
+                drop(role);
+
+                update_surface_viewport(
+                    &state.inner.world,
+                    state.inner.world.query_one(target).unwrap(),
+                );
+
+                let (surface, attach, callback) = state
+                    .inner
+                    .world
+                    .query_one_mut::<(
+                        &client::wl_surface::WlSurface,
+                        Option<&SurfaceAttach>,
+                        Option<&WlCallback>,
+                    )>(target)
+                    .unwrap();
+                if let Some(SurfaceAttach { buffer, x, y }) = attach {
+                    surface.attach(buffer.as_ref(), *x, *y);
+                }
+                if let Some(callback) = callback {
+                    surface.frame(&state.inner.qh, callback.clone());
+                }
+                surface.commit();
+                let mut cmd = CommandBuffer::new();
+                cmd.remove_one::<SurfaceAttach>(target);
+                cmd.remove_one::<WlCallback>(target);
+                cmd.run_on(&mut state.inner.world);
+            }
+            zwlr_layer_surface_v1::Event::Closed => {
+                let Some(role) = data.get::<&SurfaceRole>() else {
+                    return;
+                };
+                let SurfaceRole::Notification(Some(notification)) = &*role else {
+                    return;
+                };
+                if notification.layer_surface.id() != id {
+                    return;
+                }
+                let Some(window) = data.get::<&x::Window>() else {
+                    return;
+                };
+                state.connection.unmap_window(*window);
+            }
+            _ => {}
+        }
+    }
 }
 
-pub(super) fn update_surface_viewport(
-    world: &World,
-    mut surface_query: hecs::QueryOne<(
-        &WindowData,
-        &WpViewport,
-        &SurfaceScaleFactor,
-        Option<&mut SurfaceRole>,
-        &WlSurface,
-    )>,
-) {
-    let (window_data, viewport, scale_factor, mut role, surface) = surface_query.get().unwrap();
+type SurfaceViewportQuery<'a> = hecs::QueryOne<
+    'a,
+    (
+        &'a WindowData,
+        &'a WpViewport,
+        &'a SurfaceScaleFactor,
+        Option<&'a mut SurfaceRole>,
+        &'a WlSurface,
+        &'a client::wl_surface::WlSurface,
+    ),
+>;
+
+pub(super) fn update_surface_viewport(world: &World, mut surface_query: SurfaceViewportQuery<'_>) {
+    let (window_data, viewport, scale_factor, role, surface, client_surface) =
+        surface_query.get().unwrap();
     let dims = &window_data.attrs.dims;
     let size_hints = &window_data.attrs.size_hints;
 
@@ -498,23 +579,33 @@ pub(super) fn update_surface_viewport(
         viewport.set_destination(width, height);
     }
 
-    let mut toplevel_data = match &mut role {
-        Some(SurfaceRole::Toplevel(Some(data))) => Some(data),
-        _ => None,
-    };
-    if let Some(d) = toplevel_data
-        .as_mut()
-        .and_then(|d| d.decoration.satellite.as_deref_mut())
-    {
-        d.draw_decorations(world, width, scale_factor.0 as f32);
+    match role {
+        Some(SurfaceRole::Toplevel(Some(toplevel))) => {
+            if let Some(decoration) = toplevel.decoration.satellite.as_deref_mut() {
+                decoration.draw_decorations(world, width, scale_factor.0 as f32);
+            }
+            if let Some(hints) = size_hints {
+                update_size_hints(toplevel, hints, scale_factor.0);
+            }
+        }
+        Some(SurfaceRole::Notification(Some(notification))) => {
+            let geometry = notification_layer_geometry(
+                *dims,
+                notification.output_x,
+                notification.output_y,
+                scale_factor.0,
+            );
+            notification
+                .layer_surface
+                .set_size(geometry.width, geometry.height);
+            notification
+                .layer_surface
+                .set_margin(geometry.top, 0, 0, geometry.left);
+            client_surface.commit();
+        }
+        _ => {}
     }
     debug!("{} viewport: {width}x{height}", surface.id());
-
-    if let Some(hints) = size_hints {
-        if let Some(data) = toplevel_data {
-            update_size_hints(data, hints, scale_factor.0);
-        };
-    }
 }
 
 pub(super) fn update_size_hints(data: &ToplevelData, hints: &WmNormalHints, scale: f64) {
@@ -661,11 +752,12 @@ impl Event for client::wl_pointer::Event {
                 cmd.insert(target, (*scale,));
 
                 let surface_is_popup = matches!(role, SurfaceRole::Popup(_));
+                let surface_can_parent_popups = matches!(role, SurfaceRole::Toplevel(_));
                 let mut do_enter = || {
                     debug!("pointer entering {} ({serial} {})", surface.id(), scale.0);
                     server.enter(serial, surface, surface_x * scale.0, surface_y * scale.0);
                     connection.raise_to_top(*window);
-                    if !surface_is_popup {
+                    if surface_can_parent_popups {
                         state.last_hovered = Some(*window);
                     }
                     cmd.insert_one(target, CurrentSurface::Xwayland(surface_entity.unwrap()));
@@ -1148,6 +1240,7 @@ fn update_output_offset(
         &state.world,
         connection,
     );
+    state.refresh_notification_origins();
 }
 
 fn update_window_output_offsets(
