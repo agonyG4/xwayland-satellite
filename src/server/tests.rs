@@ -143,6 +143,7 @@ fn notification_layer_surface_waits_for_configure_and_does_not_take_focus() {
             dims,
             fullscreen: false,
             maximized: false,
+            net_wm_state_writes: 0,
         },
     );
     f.satellite
@@ -319,6 +320,7 @@ fn notification_falls_back_to_xdg_toplevel_without_layer_shell() {
             dims,
             fullscreen: false,
             maximized: false,
+            net_wm_state_writes: 0,
         },
     );
     f.satellite
@@ -441,6 +443,7 @@ struct WindowData {
     mapped: bool,
     fullscreen: bool,
     maximized: bool,
+    net_wm_state_writes: usize,
     dims: WindowDims,
 }
 #[derive(Default)]
@@ -500,6 +503,7 @@ impl super::XConnection for FakeXConnection {
         let data = self.window_mut(window);
         data.fullscreen = fullscreen;
         data.maximized = maximized;
+        data.net_wm_state_writes += 1;
     }
 
     #[track_caller]
@@ -1006,6 +1010,7 @@ impl TestFixture<FakeXConnection> {
             },
             fullscreen: false,
             maximized: false,
+            net_wm_state_writes: 0,
         };
 
         self.new_window(window, false, data);
@@ -1082,6 +1087,7 @@ impl TestFixture<FakeXConnection> {
             dims,
             fullscreen: false,
             maximized: false,
+            net_wm_state_writes: 0,
         };
         self.new_window(window, true, data);
         self.map_window(comp, window, &surface.obj, &buffer);
@@ -1181,6 +1187,7 @@ impl TestFixture<FakeXConnection> {
             },
             fullscreen: false,
             maximized: false,
+            net_wm_state_writes: 0,
         };
         self.new_window(win_popup, override_redirect, data);
         if !override_redirect {
@@ -1721,6 +1728,45 @@ fn configure_updates_net_wm_state() {
     assert!(!data.fullscreen);
 }
 
+// Wine waits for the window manager to rewrite _NET_WM_STATE after each request and holds back
+// configures until then, so a request that changes nothing must still be answered.
+#[test]
+fn no_op_net_wm_state_request_is_acknowledged() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let win = Window::new(1);
+    let (_, id) = f.create_toplevel(&comp, win);
+
+    let writes = f.connection().window(win).net_wm_state_writes;
+    f.satellite
+        .request_net_wm_state(win, Some(SetState::Remove), None);
+    f.run();
+    f.run();
+    let data = f.connection().window(win);
+    assert_eq!(data.net_wm_state_writes, writes + 1);
+    assert!(!data.fullscreen);
+    let toplevel = f.testwl.get_surface_data(id).unwrap();
+    assert!(
+        !toplevel
+            .toplevel()
+            .states
+            .contains(&xdg_toplevel::State::Fullscreen)
+    );
+
+    // A state satellite doesn't track still gets an answer.
+    f.satellite.request_net_wm_state(win, None, None);
+    f.run();
+    assert_eq!(f.connection().window(win).net_wm_state_writes, writes + 2);
+
+    // A real change is answered by the compositor's configure, not immediately.
+    f.satellite
+        .request_net_wm_state(win, Some(SetState::Add), None);
+    f.run();
+    f.run();
+    let data = f.connection().window(win);
+    assert!(data.fullscreen);
+    assert_eq!(data.net_wm_state_writes, writes + 3);
+}
+
 #[test]
 fn minimize() {
     let (mut f, comp) = TestFixture::new_with_compositor();
@@ -1793,6 +1839,7 @@ fn window_group_properties() {
         },
         fullscreen: false,
         maximized: false,
+        net_wm_state_writes: 0,
     };
 
     let (_, surface) = comp.create_surface();
@@ -1833,6 +1880,7 @@ fn splash_window_fixed_size() {
         dims,
         fullscreen: false,
         maximized: false,
+        net_wm_state_writes: 0,
     };
     f.new_window(splash, false, data);
     f.satellite
@@ -2573,6 +2621,7 @@ fn reconfigure_popup_after_map() {
         dims: old_dims,
         fullscreen: false,
         maximized: false,
+        net_wm_state_writes: 0,
     };
     f.new_window(popup, true, popup_data);
     f.satellite.map_window(popup);
@@ -2802,6 +2851,7 @@ fn fullscreen_heuristic() {
             },
             fullscreen: false,
             maximized: false,
+            net_wm_state_writes: 0,
         };
         f.new_window(window, override_redirect, data);
         f.map_window(&comp, window, &surface.obj, &buffer);
@@ -3041,6 +3091,7 @@ fn toplevel_size_limits_scaled() {
         },
         fullscreen: false,
         maximized: false,
+        net_wm_state_writes: 0,
     };
     f.new_window(window, false, data);
     f.satellite.set_size_hints(
@@ -3188,6 +3239,7 @@ fn transient_for_toplevel() {
             },
             fullscreen: false,
             maximized: false,
+            net_wm_state_writes: 0,
         },
     );
 
@@ -3365,6 +3417,7 @@ fn quick_destroy_window_with_serial() {
         },
         fullscreen: false,
         maximized: false,
+        net_wm_state_writes: 0,
     };
     f.new_window(window, false, data);
     f.satellite.map_window(window);
@@ -3635,6 +3688,7 @@ fn client_side_decorations_no_global() {
         },
         fullscreen: false,
         maximized: false,
+        net_wm_state_writes: 0,
     };
 
     f.new_window(window, false, data);

@@ -561,11 +561,12 @@ impl XState {
 
                 trace!("_NET_WM_STATE ({action:?}) props: {prop1:?} {prop2:?}");
 
+                let mut fullscreen = false;
                 let mut maximized = false;
                 for prop in [prop1, prop2] {
                     match prop {
                         x if x == self.atoms.wm_fullscreen => {
-                            server_state.set_fullscreen(e.window(), action);
+                            fullscreen = true;
                         }
                         // Clients send VERT and HORZ together for one maximize request, so only
                         // flag it here and apply the action once below. Applying it per prop would
@@ -578,9 +579,13 @@ impl XState {
                         _ => {}
                     }
                 }
-                if maximized {
-                    server_state.set_maximized(e.window(), action);
-                }
+                // Always go through here, even for states satellite doesn't track (like
+                // _NET_WM_STATE_ABOVE): the request still needs an answer.
+                server_state.request_net_wm_state(
+                    e.window(),
+                    fullscreen.then_some(action),
+                    maximized.then_some(action),
+                );
             }
             x if x == self.atoms.wm_change_state => {
                 // Clients control the format of their own messages, so don't panic on a bad one.

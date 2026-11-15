@@ -683,6 +683,56 @@ impl<S: X11Selection> ServerState<NoConnection<S>> {
 }
 
 impl<C: XConnection> ServerState<C> {
+    /// Handles a client's `_NET_WM_STATE` client message.
+    ///
+    /// The window manager answers every such request by rewriting `_NET_WM_STATE`, and Wine
+    /// (winex11 since 10.x) holds back every later configure and state change until it sees
+    /// that answer. A request the compositor turns into a real change gets answered by the
+    /// next xdg configure; a request that changes nothing (removing fullscreen from a window
+    /// that isn't fullscreen) produces no configure, so it is answered here with the current
+    /// state. Without this, a Wine game switching from borderless to windowed stays stuck at
+    /// its old size until something else rewrites the property.
+    pub fn request_net_wm_state(
+        &mut self,
+        window: x::Window,
+        fullscreen: Option<super::xstate::SetState>,
+        maximized: Option<super::xstate::SetState>,
+    ) {
+        let Some((is_fullscreen, is_maximized)) = self.toplevel_wm_state(window) else {
+            if let Some(state) = fullscreen {
+                self.set_fullscreen(window, state);
+            }
+            if let Some(state) = maximized {
+                self.set_maximized(window, state);
+            }
+            return;
+        };
+        let resolve = |state: Option<super::xstate::SetState>, current: bool| match state {
+            None => current,
+            Some(super::xstate::SetState::Add) => true,
+            Some(super::xstate::SetState::Remove) => false,
+            Some(super::xstate::SetState::Toggle) => !current,
+        };
+        let want_fullscreen = resolve(fullscreen, is_fullscreen);
+        let want_maximized = resolve(maximized, is_maximized);
+
+        if want_fullscreen == is_fullscreen && want_maximized == is_maximized {
+            debug!(
+                "acknowledging no-op _NET_WM_STATE request for {window:?} \
+                 (fullscreen: {is_fullscreen}, maximized: {is_maximized})"
+            );
+            self.connection
+                .set_net_wm_state(window, is_fullscreen, is_maximized);
+            return;
+        }
+        if want_fullscreen != is_fullscreen {
+            self.set_fullscreen(window, fullscreen.unwrap());
+        }
+        if want_maximized != is_maximized {
+            self.set_maximized(window, maximized.unwrap());
+        }
+    }
+
     pub fn run(&mut self) {
         if let Some(r) = self.queue.prepare_read() {
             let fd = r.connection_fd();
@@ -1343,6 +1393,20 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         };
 
         f(toplevel);
+    }
+
+    /// The (fullscreen, maximized) state of the mapped toplevel for `window`, as last configured.
+    fn toplevel_wm_state(&self, window: x::Window) -> Option<(bool, bool)> {
+        let data = self
+            .windows
+            .get(&window)
+            .copied()
+            .and_then(|id| self.world.entity(id).ok())?;
+        let role = data.get::<&SurfaceRole>()?;
+        let SurfaceRole::Toplevel(Some(toplevel)) = &*role else {
+            return None;
+        };
+        Some((toplevel.fullscreen, toplevel.maximized))
     }
 
     pub fn set_fullscreen(&mut self, window: x::Window, state: super::xstate::SetState) {
