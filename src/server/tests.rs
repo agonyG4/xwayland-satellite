@@ -1752,11 +1752,6 @@ fn no_op_net_wm_state_request_is_acknowledged() {
             .contains(&xdg_toplevel::State::Fullscreen)
     );
 
-    // A state satellite doesn't track still gets an answer.
-    f.satellite.request_net_wm_state(win, None, None);
-    f.run();
-    assert_eq!(f.connection().window(win).net_wm_state_writes, writes + 2);
-
     // A real change is answered by the compositor's configure, not immediately.
     f.satellite
         .request_net_wm_state(win, Some(SetState::Add), None);
@@ -1764,7 +1759,7 @@ fn no_op_net_wm_state_request_is_acknowledged() {
     f.run();
     let data = f.connection().window(win);
     assert!(data.fullscreen);
-    assert_eq!(data.net_wm_state_writes, writes + 3);
+    assert_eq!(data.net_wm_state_writes, writes + 2);
 }
 
 #[test]

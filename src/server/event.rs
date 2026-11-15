@@ -353,6 +353,9 @@ impl SurfaceEvents {
             update_surface_viewport(&state.world, state.world.query_one(target).unwrap());
         }
 
+        let mut cmd = CommandBuffer::new();
+
+        let sync_points = state.world.remove_one::<PendingSyncPoints>(target).ok();
         let (surface, attach, callback) = state
             .world
             .query_one_mut::<(
@@ -361,9 +364,9 @@ impl SurfaceEvents {
                 Option<&WlCallback>,
             )>(target)
             .unwrap();
-
-        let mut cmd = CommandBuffer::new();
-
+        if let Some(sync_points) = sync_points {
+            sync_points.apply(attach);
+        }
         if let Some(SurfaceAttach { buffer, x, y }) = attach {
             surface.attach(buffer.as_ref(), *x, *y);
             cmd.remove_one::<SurfaceAttach>(target);
@@ -514,6 +517,7 @@ impl SurfaceEvents {
                     state.inner.world.query_one(target).unwrap(),
                 );
 
+                let sync_points = state.inner.world.remove_one::<PendingSyncPoints>(target).ok();
                 let (surface, attach, callback) = state
                     .inner
                     .world
@@ -523,6 +527,9 @@ impl SurfaceEvents {
                         Option<&WlCallback>,
                     )>(target)
                     .unwrap();
+                if let Some(sync_points) = sync_points {
+                    sync_points.apply(attach);
+                }
                 if let Some(SurfaceAttach { buffer, x, y }) = attach {
                     surface.attach(buffer.as_ref(), *x, *y);
                 }

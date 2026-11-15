@@ -1252,12 +1252,13 @@ impl<S: X11Selection>
         use s_sync::wp_linux_drm_syncobj_manager_v1::Request;
         match request {
             Request::GetSurface { id, surface } => {
+                let entity: Entity = surface.data().copied().unwrap();
                 let c_surface = state
                     .world
-                    .get::<&client::wl_surface::WlSurface>(surface.data().copied().unwrap())
+                    .get::<&client::wl_surface::WlSurface>(entity)
                     .unwrap();
                 let client = client.get_surface(&c_surface, &state.qh, ());
-                data_init.init(id, client);
+                data_init.init(id, SyncobjSurfaceData { client, entity });
             }
             Request::ImportTimeline { id, fd } => {
                 let timeline = client.import_timeline(fd.as_fd(), &state.qh, ());
@@ -1274,37 +1275,84 @@ impl<S: X11Selection>
 impl<S: X11Selection>
     Dispatch<
         s_sync::wp_linux_drm_syncobj_surface_v1::WpLinuxDrmSyncobjSurfaceV1,
-        c_sync::wp_linux_drm_syncobj_surface_v1::WpLinuxDrmSyncobjSurfaceV1,
+        SyncobjSurfaceData,
     > for InnerServerState<S>
 {
     fn request(
-        _: &mut Self,
+        state: &mut Self,
         _: &Client,
         _: &s_sync::wp_linux_drm_syncobj_surface_v1::WpLinuxDrmSyncobjSurfaceV1,
         request: <s_sync::wp_linux_drm_syncobj_surface_v1::WpLinuxDrmSyncobjSurfaceV1 as Resource>::Request,
-        client: &c_sync::wp_linux_drm_syncobj_surface_v1::WpLinuxDrmSyncobjSurfaceV1,
+        data: &SyncobjSurfaceData,
         _: &DisplayHandle,
         _: &mut wayland_server::DataInit<'_, Self>,
     ) {
         use s_sync::wp_linux_drm_syncobj_surface_v1::Request;
+        let client = &data.client;
+        // Points set while the surface is unconfigured go with the held-back attach (see
+        // PendingSyncPoints), not straight to the compositor.
+        let configured = state
+            .world
+            .get::<&SurfaceRole>(data.entity)
+            .map_or(true, |role| role.configured());
+        let point = |timeline: &s_sync::wp_linux_drm_syncobj_timeline_v1::WpLinuxDrmSyncobjTimelineV1,
+                     hi: u32,
+                     lo: u32| {
+            let c_timeline: &c_sync::wp_linux_drm_syncobj_timeline_v1::WpLinuxDrmSyncobjTimelineV1 =
+                timeline.data().unwrap();
+            (c_timeline.clone(), hi, lo)
+        };
+        let mut defer = |acquire: bool, sync_point: SyncPoint| {
+            if !state.world.contains(data.entity) {
+                return;
+            }
+            if state.world.get::<&PendingSyncPoints>(data.entity).is_err() {
+                let _ = state
+                    .world
+                    .insert_one(data.entity, PendingSyncPoints::default());
+            }
+            let mut pending = state
+                .world
+                .get::<&mut PendingSyncPoints>(data.entity)
+                .unwrap();
+            pending.syncobj = Some(client.clone());
+            if acquire {
+                pending.acquire = Some(sync_point);
+            } else {
+                pending.release = Some(sync_point);
+            }
+        };
         match request {
             Request::SetAcquirePoint {
                 timeline,
                 point_hi,
                 point_lo,
             } => {
-                let c_timeline: &c_sync::wp_linux_drm_syncobj_timeline_v1::WpLinuxDrmSyncobjTimelineV1 = timeline.data().unwrap();
-                client.set_acquire_point(c_timeline, point_hi, point_lo);
+                let (c_timeline, hi, lo) = point(&timeline, point_hi, point_lo);
+                if configured {
+                    client.set_acquire_point(&c_timeline, hi, lo);
+                } else {
+                    defer(true, (c_timeline, hi, lo));
+                }
             }
             Request::SetReleasePoint {
                 timeline,
                 point_hi,
                 point_lo,
             } => {
-                let c_timeline: &c_sync::wp_linux_drm_syncobj_timeline_v1::WpLinuxDrmSyncobjTimelineV1 = timeline.data().unwrap();
-                client.set_release_point(c_timeline, point_hi, point_lo);
+                let (c_timeline, hi, lo) = point(&timeline, point_hi, point_lo);
+                if configured {
+                    client.set_release_point(&c_timeline, hi, lo);
+                } else {
+                    defer(false, (c_timeline, hi, lo));
+                }
             }
-            Request::Destroy => client.destroy(),
+            Request::Destroy => {
+                if state.world.contains(data.entity) {
+                    let _ = state.world.remove_one::<PendingSyncPoints>(data.entity);
+                }
+                client.destroy();
+            }
             other => warn!("unhandled drm syncobj surface request: {other:?}"),
         }
     }

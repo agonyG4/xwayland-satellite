@@ -192,6 +192,49 @@ struct SurfaceAttach {
     y: i32,
 }
 
+use wayland_protocols::wp::linux_drm_syncobj::v1::client as c_sync;
+
+type SyncPoint = (
+    c_sync::wp_linux_drm_syncobj_timeline_v1::WpLinuxDrmSyncobjTimelineV1,
+    u32,
+    u32,
+);
+
+/// Explicit-sync points Xwayland set while the surface was unconfigured. They belong to the
+/// commit satellite held back with the deferred [`SurfaceAttach`], so they're forwarded only
+/// together with that buffer. Forwarding them at once would leave them pending on the
+/// compositor side, and satellite's own buffer-less commit (role creation, null attach) then
+/// fails with "explicit sync points were set without an attached buffer", killing satellite.
+#[derive(Default)]
+struct PendingSyncPoints {
+    syncobj: Option<c_sync::wp_linux_drm_syncobj_surface_v1::WpLinuxDrmSyncobjSurfaceV1>,
+    acquire: Option<SyncPoint>,
+    release: Option<SyncPoint>,
+}
+
+impl PendingSyncPoints {
+    /// Forwards the held points if the deferred attach carries a buffer; otherwise drops them,
+    /// since a commit without a buffer must not have sync points.
+    fn apply(self, attach: Option<&SurfaceAttach>) {
+        let has_buffer = attach.is_some_and(|attach| attach.buffer.is_some());
+        let Some(syncobj) = self.syncobj.filter(|_| has_buffer) else {
+            return;
+        };
+        if let Some((timeline, hi, lo)) = self.acquire {
+            syncobj.set_acquire_point(&timeline, hi, lo);
+        }
+        if let Some((timeline, hi, lo)) = self.release {
+            syncobj.set_release_point(&timeline, hi, lo);
+        }
+    }
+}
+
+/// Server-side user data of a `wp_linux_drm_syncobj_surface_v1`.
+pub(crate) struct SyncobjSurfaceData {
+    client: c_sync::wp_linux_drm_syncobj_surface_v1::WpLinuxDrmSyncobjSurfaceV1,
+    entity: Entity,
+}
+
 #[derive(PartialEq, Eq, Debug)]
 struct SurfaceSerial([u32; 2]);
 

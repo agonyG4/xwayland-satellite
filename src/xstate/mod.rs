@@ -579,13 +579,15 @@ impl XState {
                         _ => {}
                     }
                 }
-                // Always go through here, even for states satellite doesn't track (like
-                // _NET_WM_STATE_ABOVE): the request still needs an answer.
-                server_state.request_net_wm_state(
-                    e.window(),
-                    fullscreen.then_some(action),
-                    maximized.then_some(action),
-                );
+                // Only fullscreen and maximized are handled (and answered); other states are
+                // left to the client, as before.
+                if fullscreen || maximized {
+                    server_state.request_net_wm_state(
+                        e.window(),
+                        fullscreen.then_some(action),
+                        maximized.then_some(action),
+                    );
+                }
             }
             x if x == self.atoms.wm_change_state => {
                 // Clients control the format of their own messages, so don't panic on a bad one.
@@ -1439,8 +1441,34 @@ impl XConnection for RealConnection {
     }
 
     fn set_net_wm_state(&mut self, window: x::Window, fullscreen: bool, maximized: bool) {
-        // _NET_WM_STATE is the full set of active states, so write every one that applies.
-        let mut data = Vec::with_capacity(3);
+        // _NET_WM_STATE is the full set of active states. satellite only owns fullscreen and
+        // maximized, so keep every other atom already there (skip-taskbar, above, ...): dropping
+        // them makes clients like Chromium/Steam request them again, and answering that request
+        // by dropping them again loops forever.
+        let owned = [
+            self.atoms.wm_fullscreen,
+            self.atoms.wm_maximized_vert,
+            self.atoms.wm_maximized_horz,
+        ];
+        let mut data: Vec<x::Atom> = self
+            .connection
+            .wait_for_reply(self.connection.send_request(&x::GetProperty {
+                delete: false,
+                window,
+                property: self.atoms.net_wm_state,
+                r#type: x::ATOM_ATOM,
+                long_offset: 0,
+                long_length: 64,
+            }))
+            .map(|reply| {
+                reply
+                    .value::<x::Atom>()
+                    .iter()
+                    .copied()
+                    .filter(|atom| !owned.contains(atom))
+                    .collect()
+            })
+            .unwrap_or_default();
         if fullscreen {
             data.push(self.atoms.wm_fullscreen);
         }
