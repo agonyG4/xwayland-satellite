@@ -316,6 +316,8 @@ struct PopupData {
 struct NotificationData {
     layer_surface: ZwlrLayerSurfaceV1,
     configured: bool,
+    /// Xwayland attached a null buffer that the next commit will apply (an unmap).
+    null_attach_pending: bool,
     output: Entity,
     output_x: i32,
     output_y: i32,
@@ -1777,6 +1779,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             let role = SurfaceRole::Notification(Some(NotificationData {
                 layer_surface,
                 configured: false,
+                null_attach_pending: false,
                 output: output_entity,
                 output_x,
                 output_y,

@@ -171,6 +171,9 @@ pub struct Notification {
     pub margins: (i32, i32, i32, i32),
     pub keyboard_interactivity: u32,
     pub acked_configures: Vec<u32>,
+    /// Like wlroots: set initially and by a null-buffer commit (unmap), cleared by an ack.
+    pub awaiting_ack: bool,
+    pub mapped: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1250,6 +1253,8 @@ impl Dispatch<ZwlrLayerShellV1, ()> for State {
                     margins: (0, 0, 0, 0),
                     keyboard_interactivity: 0,
                     acked_configures: Vec::new(),
+                    awaiting_ack: true,
+                    mapped: false,
                 }));
             }
             zwlr_layer_shell_v1::Request::Destroy => {}
@@ -1298,6 +1303,7 @@ impl Dispatch<ZwlrLayerSurfaceV1, SurfaceId> for State {
             } => notification.keyboard_interactivity = keyboard_interactivity.into(),
             zwlr_layer_surface_v1::Request::AckConfigure { serial } => {
                 notification.acked_configures.push(serial);
+                notification.awaiting_ack = false;
             }
             zwlr_layer_surface_v1::Request::SetLayer { layer } => {
                 notification.layer = layer.into();
@@ -2257,7 +2263,19 @@ impl Dispatch<WlSurface, ()> for State {
                     height,
                 });
             }
-            Commit => {}
+            Commit => {
+                if let Some(SurfaceRole::Notification(notification)) = data.role.as_mut() {
+                    if data.buffer.is_none() {
+                        if std::mem::take(&mut notification.mapped) {
+                            notification.awaiting_ack = true;
+                        }
+                    } else if notification.awaiting_ack {
+                        panic!("layer surface buffer committed before configure was acknowledged");
+                    } else {
+                        notification.mapped = true;
+                    }
+                }
+            }
             Destroy => {
                 let id = SurfaceId(resource.id().protocol_id());
                 if let Some(kb) = state

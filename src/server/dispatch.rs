@@ -111,6 +111,10 @@ impl<S: X11Selection> Dispatch<WlSurface, Entity> for InnerServerState<S> {
                 });
 
                 if configured {
+                    if let Some(SurfaceRole::Notification(Some(notification))) = role.as_deref_mut()
+                    {
+                        notification.null_attach_pending = buffer.is_none();
+                    }
                     client.attach(buffer.as_deref(), x, y);
                 } else {
                     let buffer = buffer.as_deref().cloned();
@@ -138,6 +142,18 @@ impl<S: X11Selection> Dispatch<WlSurface, Entity> for InnerServerState<S> {
             Request::<WlSurface>::Commit => {
                 if configured {
                     client.commit();
+                    // A null-buffer commit unmaps a layer surface and returns it to its initial
+                    // state: the next buffer must wait for a fresh configure, which this empty
+                    // commit requests. Forwarding Xwayland's next buffer straight away is a
+                    // protocol error that gets satellite disconnected.
+                    if let Some(SurfaceRole::Notification(Some(notification))) = role.as_deref_mut()
+                        && std::mem::take(&mut notification.null_attach_pending)
+                    {
+                        debug!(
+                            "notification {client:?} unmapped by null buffer, awaiting configure"
+                        );
+                        notification.configured = false;
+                    }
                 }
             }
             Request::<WlSurface>::Destroy => {
@@ -1295,13 +1311,14 @@ impl<S: X11Selection>
             .world
             .get::<&SurfaceRole>(data.entity)
             .map_or(true, |role| role.configured());
-        let point = |timeline: &s_sync::wp_linux_drm_syncobj_timeline_v1::WpLinuxDrmSyncobjTimelineV1,
-                     hi: u32,
-                     lo: u32| {
-            let c_timeline: &c_sync::wp_linux_drm_syncobj_timeline_v1::WpLinuxDrmSyncobjTimelineV1 =
+        let point =
+            |timeline: &s_sync::wp_linux_drm_syncobj_timeline_v1::WpLinuxDrmSyncobjTimelineV1,
+             hi: u32,
+             lo: u32| {
+                let c_timeline: &c_sync::wp_linux_drm_syncobj_timeline_v1::WpLinuxDrmSyncobjTimelineV1 =
                 timeline.data().unwrap();
-            (c_timeline.clone(), hi, lo)
-        };
+                (c_timeline.clone(), hi, lo)
+            };
         let mut defer = |acquire: bool, sync_point: SyncPoint| {
             if !state.world.contains(data.entity) {
                 return;

@@ -201,6 +201,53 @@ fn notification_layer_surface_waits_for_configure_and_does_not_take_focus() {
     assert_eq!(f.connection().window(window).dims, dims);
     assert_eq!(f.connection().focused_window, None);
 
+    // Xwayland can unmap the notification with a null buffer and attach a new one later on
+    // the same surface. The null commit resets the layer surface, so the next buffer must wait
+    // for a fresh configure instead of being forwarded (compositors disconnect us for it).
+    surface
+        .obj
+        .send_request(Req::<WlSurface>::Attach {
+            buffer: None,
+            x: 0,
+            y: 0,
+        })
+        .unwrap();
+    surface.obj.send_request(Req::<WlSurface>::Commit).unwrap();
+    f.run();
+    assert!(
+        f.testwl
+            .get_surface_data(surface_id)
+            .unwrap()
+            .buffer
+            .is_none()
+    );
+    surface
+        .obj
+        .send_request(Req::<WlSurface>::Attach {
+            buffer: Some(buffer.obj.clone()),
+            x: 0,
+            y: 0,
+        })
+        .unwrap();
+    surface.obj.send_request(Req::<WlSurface>::Commit).unwrap();
+    f.run();
+    let surface_data = f.testwl.get_surface_data(surface_id).unwrap();
+    assert!(
+        surface_data.buffer.is_none(),
+        "buffer forwarded to an unmapped layer surface before a new configure"
+    );
+    f.testwl.configure_notification(surface_id, 61, 26);
+    f.run();
+    let surface_data = f.testwl.get_surface_data(surface_id).unwrap();
+    let Some(testwl::SurfaceRole::Notification(notification)) = &surface_data.role else {
+        panic!("notification role lost after null-buffer remap");
+    };
+    assert_eq!(notification.acked_configures.len(), 2);
+    assert!(
+        surface_data.buffer.is_some(),
+        "held buffer not attached after the remap configure"
+    );
+
     // Entering the second output after mapping must preserve its normalized origin.
     f.testwl.move_surface_to_output(surface_id, &output);
     f.run();
