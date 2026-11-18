@@ -39,6 +39,13 @@ as any other standard X11 window manager. This includes:
 In addition, satellite must do some other things that a normal X11 window manager wouldn't - but a compositor integrating
 Xwayland would - such as synchronize X11 and Wayland selections. This is explained further in the Wayland server section.
 
+Drag and drop from Wayland sources onto X11 windows is also bridged here: Xwayland does not do it when a window manager
+is attached (`-wm`), so satellite is the XDND source. `server::dnd` turns the compositor's `wl_data_device` events into
+events for the X11 window behind the surface, and `xstate::dnd` speaks XDND to that window (`XdndEnter`/`Position`/
+`Leave`/`Drop`), answers requests for `XdndSelection` from the Wayland offer, and reports the window's `XdndStatus` and
+`XdndFinished` back to the compositor with `wl_data_offer.accept`, `set_actions` and `finish`. Drags that start in an
+X11 window are not bridged.
+
 The way that satellite manages windows from the X11 point of view is as follows:
 
 - All monitors maintain their relative positions to one another. Their absolute position is such that
