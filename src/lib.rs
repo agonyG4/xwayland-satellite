@@ -240,6 +240,10 @@ pub fn main(mut data: impl RunData) -> Option<()> {
             xstate.set_primary_selection(sel);
         }
 
+        for event in server_state.take_dnd_events() {
+            xstate.handle_dnd_event(event, &mut server_state);
+        }
+
         if let Some(scale) = server_state.new_global_scale() {
             xstate.update_global_scale(scale);
         }

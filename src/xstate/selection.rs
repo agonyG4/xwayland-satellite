@@ -224,12 +224,58 @@ impl Selection {
 }
 
 pub struct WaylandIncrInfo {
-    data: Vec<u8>,
-    start: usize,
-    property: x::Atom,
-    target_window: x::Window,
-    target_type: x::Atom,
-    max_req_bytes: usize,
+    pub(super) data: Vec<u8>,
+    pub(super) start: usize,
+    pub(super) property: x::Atom,
+    pub(super) target_window: x::Window,
+    pub(super) target_type: x::Atom,
+    pub(super) max_req_bytes: usize,
+}
+
+/// Progress an INCR transfer of Wayland-owned data to an X11 requestor.
+///
+/// Returns `true` if `event` belonged to the transfer in `incr_data`, whether or not writing
+/// the next chunk succeeded.
+pub(super) fn advance_incr(
+    incr_data: &mut Option<WaylandIncrInfo>,
+    event: &x::PropertyNotifyEvent,
+    connection: &xcb::Connection,
+) -> bool {
+    let Some(info) = incr_data.as_mut() else {
+        return false;
+    };
+    if info.property != event.atom() {
+        return false;
+    }
+
+    let incr_end = std::cmp::min(info.max_req_bytes + info.start, info.data.len());
+
+    if let Err(e) = connection.send_and_check_request(&x::ChangeProperty {
+        mode: x::PropMode::Append,
+        window: info.target_window,
+        property: info.property,
+        r#type: info.target_type,
+        data: &info.data[info.start..incr_end],
+    }) {
+        warn!("failed to write selection data: {e:?}");
+        *incr_data = None;
+        return true;
+    }
+
+    if info.start == incr_end {
+        debug!(
+            "completed incr for mime {}",
+            get_atom_name(connection, info.target_type)
+        );
+        *incr_data = None;
+    } else {
+        debug!(
+            "received some incr data for {}",
+            get_atom_name(connection, info.target_type)
+        );
+        info.start = incr_end;
+    }
+    true
 }
 
 pub struct WaylandSelection<T: SelectionType> {
@@ -244,44 +290,7 @@ impl<T: SelectionType> WaylandSelection<T> {
         event: &x::PropertyNotifyEvent,
         connection: &xcb::Connection,
     ) -> bool {
-        let Some(incr_data) = self.incr_data.as_mut() else {
-            return false;
-        };
-        if incr_data.property != event.atom() {
-            return false;
-        }
-
-        let incr_end = std::cmp::min(
-            incr_data.max_req_bytes + incr_data.start,
-            incr_data.data.len(),
-        );
-
-        if let Err(e) = connection.send_and_check_request(&x::ChangeProperty {
-            mode: x::PropMode::Append,
-            window: incr_data.target_window,
-            property: incr_data.property,
-            r#type: incr_data.target_type,
-            data: &incr_data.data[incr_data.start..incr_end],
-        }) {
-            warn!("failed to write selection data: {e:?}");
-            self.incr_data = None;
-            return true;
-        }
-
-        if incr_data.start == incr_end {
-            debug!(
-                "completed incr for mime {}",
-                get_atom_name(connection, incr_data.target_type)
-            );
-            self.incr_data = None;
-        } else {
-            debug!(
-                "received some incr data for {}",
-                get_atom_name(connection, incr_data.target_type)
-            );
-            incr_data.start = incr_end;
-        }
-        true
+        advance_incr(&mut self.incr_data, event, connection)
     }
 }
 
@@ -969,5 +978,6 @@ impl XState {
         }
         inner(&self.connection, event, &mut self.selection_state.primary)
             || inner(&self.connection, event, &mut self.selection_state.clipboard)
+            || self.handle_dnd_property_change(event)
     }
 }

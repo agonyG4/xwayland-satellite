@@ -1,6 +1,8 @@
 mod settings;
 use settings::Settings;
+mod dnd;
 mod selection;
+use dnd::DndState;
 use selection::{Selection, SelectionState};
 #[cfg(test)]
 mod tests;
@@ -109,6 +111,7 @@ pub struct XState {
     root: x::Window,
     wm_window: x::Window,
     selection_state: SelectionState,
+    dnd: DndState,
     settings: Settings,
     max_req_bytes: usize,
 }
@@ -229,6 +232,7 @@ impl XState {
             atoms,
             window_atoms,
             selection_state,
+            dnd: DndState::default(),
             settings,
             max_req_bytes,
         };
@@ -348,6 +352,10 @@ impl XState {
         while let Some(event) = self.connection.poll_for_event().unwrap() {
             handled = true;
             trace!("x11 event: {event:?}");
+
+            if self.handle_dnd_x_event(&event, server_state) {
+                continue;
+            }
 
             if self.handle_selection_event(&event, server_state) {
                 continue;
@@ -970,6 +978,19 @@ xcb::atoms_struct! {
         primary => b"PRIMARY" only_if_exists = false,
         primary_targets => b"_primary_targets" only_if_exists = false,
         moveresize => b"_NET_WM_MOVERESIZE" only_if_exists = false,
+        xdnd_aware => b"XdndAware" only_if_exists = false,
+        xdnd_proxy => b"XdndProxy" only_if_exists = false,
+        xdnd_enter => b"XdndEnter" only_if_exists = false,
+        xdnd_position => b"XdndPosition" only_if_exists = false,
+        xdnd_status => b"XdndStatus" only_if_exists = false,
+        xdnd_leave => b"XdndLeave" only_if_exists = false,
+        xdnd_drop => b"XdndDrop" only_if_exists = false,
+        xdnd_finished => b"XdndFinished" only_if_exists = false,
+        xdnd_selection => b"XdndSelection" only_if_exists = false,
+        xdnd_type_list => b"XdndTypeList" only_if_exists = false,
+        xdnd_action_copy => b"XdndActionCopy" only_if_exists = false,
+        xdnd_action_move => b"XdndActionMove" only_if_exists = false,
+        xdnd_action_ask => b"XdndActionAsk" only_if_exists = false,
     }
 }
 

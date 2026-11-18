@@ -6,7 +6,7 @@ use smithay_client_toolkit::{
     activation::{ActivationHandler, RequestData, RequestDataExt},
     data_device_manager::{
         data_device::{DataDeviceData, DataDeviceHandler},
-        data_offer::{DataOfferHandler, SelectionOffer},
+        data_offer::{DataOfferHandler, DragOffer, SelectionOffer},
         data_source::DataSourceHandler,
     },
     delegate_activation, delegate_data_device, delegate_primary_selection,
@@ -114,6 +114,26 @@ impl<T> Default for SelectionEvents<T> {
     }
 }
 
+/// A Wayland drag-and-drop event for the pointer, as received from the compositor.
+///
+/// These are queued by the `wl_data_device` handlers and turned into [`super::dnd::DndEvent`]s
+/// (addressed to an X11 window) in `handle_clientside_events`.
+pub(super) enum ClientDndEvent {
+    Enter {
+        offer: DragOffer,
+        surface: WlSurface,
+        x: f64,
+        y: f64,
+    },
+    Motion {
+        x: f64,
+        y: f64,
+    },
+    SelectedAction(wayland_client::protocol::wl_data_device_manager::DndAction),
+    Leave,
+    Drop,
+}
+
 pub(super) struct MyWorld {
     pub world: World,
     pub global_list: GlobalList,
@@ -123,6 +143,7 @@ pub(super) struct MyWorld {
     queued_events: Vec<mpsc::Receiver<(Entity, ObjectEvent)>>,
     pub clipboard: SelectionEvents<SelectionOffer>,
     pub primary: SelectionEvents<PrimarySelectionOffer>,
+    pub dnd_events: Vec<ClientDndEvent>,
     pub pending_activations: Vec<(xcb::x::Window, String)>,
 }
 
@@ -137,6 +158,7 @@ impl MyWorld {
             queued_events: Vec::new(),
             clipboard: Default::default(),
             primary: Default::default(),
+            dnd_events: Vec::new(),
             pending_activations: Vec::new(),
         }
     }
@@ -477,6 +499,7 @@ impl DataDeviceHandler for MyWorld {
         _: &wayland_client::QueueHandle<Self>,
         _: &wayland_client::protocol::wl_data_device::WlDataDevice,
     ) {
+        self.dnd_events.push(ClientDndEvent::Drop);
     }
 
     fn motion(
@@ -484,9 +507,10 @@ impl DataDeviceHandler for MyWorld {
         _: &wayland_client::Connection,
         _: &wayland_client::QueueHandle<Self>,
         _: &wayland_client::protocol::wl_data_device::WlDataDevice,
-        _: f64,
-        _: f64,
+        x: f64,
+        y: f64,
     ) {
+        self.dnd_events.push(ClientDndEvent::Motion { x, y });
     }
 
     fn leave(
@@ -495,17 +519,29 @@ impl DataDeviceHandler for MyWorld {
         _: &wayland_client::QueueHandle<Self>,
         _: &wayland_client::protocol::wl_data_device::WlDataDevice,
     ) {
+        self.dnd_events.push(ClientDndEvent::Leave);
     }
 
     fn enter(
         &mut self,
         _: &wayland_client::Connection,
         _: &wayland_client::QueueHandle<Self>,
-        _: &wayland_client::protocol::wl_data_device::WlDataDevice,
-        _: f64,
-        _: f64,
-        _: &wayland_client::protocol::wl_surface::WlSurface,
+        data_device: &wayland_client::protocol::wl_data_device::WlDataDevice,
+        x: f64,
+        y: f64,
+        surface: &wayland_client::protocol::wl_surface::WlSurface,
     ) {
+        let data: &DataDeviceData = data_device.data().unwrap();
+        // An enter without an offer is a drag with a source the client cannot read (a
+        // sourceless drag); there is nothing to hand to an X11 window.
+        if let Some(offer) = data.drag_offer() {
+            self.dnd_events.push(ClientDndEvent::Enter {
+                offer,
+                surface: surface.clone(),
+                x,
+                y,
+            });
+        }
     }
 }
 
@@ -571,8 +607,9 @@ impl DataOfferHandler for MyWorld {
         _: &wayland_client::Connection,
         _: &wayland_client::QueueHandle<Self>,
         _: &mut smithay_client_toolkit::data_device_manager::data_offer::DragOffer,
-        _: wayland_client::protocol::wl_data_device_manager::DndAction,
+        action: wayland_client::protocol::wl_data_device_manager::DndAction,
     ) {
+        self.dnd_events.push(ClientDndEvent::SelectedAction(action));
     }
 
     fn source_actions(

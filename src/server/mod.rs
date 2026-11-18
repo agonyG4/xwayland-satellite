@@ -1,6 +1,7 @@
 mod clientside;
 mod decoration;
 mod dispatch;
+pub(crate) mod dnd;
 mod event;
 pub(crate) mod selection;
 #[cfg(test)]
@@ -581,6 +582,7 @@ pub struct InnerServerState<S: X11Selection> {
     fractional_scale: Option<WpFractionalScaleManagerV1>,
     decoration_manager: Option<ZxdgDecorationManagerV1>,
     selection_states: selection::SelectionStates<S>,
+    dnd: dnd::DndTracker,
     last_kb_serial: Option<(client::wl_seat::WlSeat, u32)>,
     activation_state: Option<ActivationState>,
     global_output_offset: GlobalOutputOffset,
@@ -689,6 +691,7 @@ impl<S: X11Selection> ServerState<NoConnection<S>> {
             viewporter,
             fractional_scale,
             selection_states,
+            dnd: Default::default(),
             last_kb_serial: None,
             activation_state,
             global_output_offset: GlobalOutputOffset {
@@ -925,6 +928,7 @@ impl<C: XConnection> ServerState<C> {
         }
 
         self.handle_selection_events();
+        self.handle_dnd_events();
         self.handle_activations();
         if let Err(e) = self.queue.flush() {
             match e {
