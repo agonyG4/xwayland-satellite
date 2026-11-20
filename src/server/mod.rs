@@ -9,7 +9,8 @@ mod tests;
 
 use self::event::*;
 use crate::xstate::{
-    Decorations, MoveResizeDirection, WindowDims, WindowRole, WmHints, WmName, WmNormalHints,
+    Decorations, MoveResizeDirection, SetState, WindowDims, WindowRole, WmHints, WmName,
+    WmNormalHints,
 };
 use crate::{X11Selection, XConnection, timespec_from_millis};
 use clientside::MyWorld;
@@ -137,6 +138,7 @@ struct WindowOutputOffset {
 #[derive(Debug)]
 struct WindowData {
     mapped: bool,
+    pending_fullscreen: Option<SetState>,
     attrs: WindowAttributes,
     output_offset: WindowOutputOffset,
     activation_token: Option<String>,
@@ -146,6 +148,7 @@ impl WindowData {
     fn new(override_redirect: bool, dims: WindowDims, activation_token: Option<String>) -> Self {
         Self {
             mapped: false,
+            pending_fullscreen: None,
             attrs: WindowAttributes {
                 role: WindowRole::new_basic(override_redirect),
                 override_redirect,
@@ -1393,6 +1396,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             };
 
             let mut win = data.get::<&mut WindowData>().unwrap();
+            win.pending_fullscreen = None;
             if !win.mapped {
                 return;
             }
@@ -1458,18 +1462,38 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         Some((toplevel.fullscreen, toplevel.maximized))
     }
 
-    pub fn set_fullscreen(&mut self, window: x::Window, state: super::xstate::SetState) {
-        self.with_toplevel(window, "fullscreen", |toplevel| {
-            use crate::xstate::SetState;
-            match state {
-                SetState::Add => toplevel.toplevel.set_fullscreen(None),
-                SetState::Remove => toplevel.toplevel.unset_fullscreen(),
-                SetState::Toggle => {
-                    if toplevel.fullscreen {
-                        toplevel.toplevel.unset_fullscreen()
-                    } else {
-                        toplevel.toplevel.set_fullscreen(None)
-                    }
+    pub fn set_fullscreen(&mut self, window: x::Window, state: SetState) {
+        // X11 may send this right after MapWindow, before xwayland-shell
+        // associates the surface and the Wayland toplevel can receive it.
+        if let Some(data) = self
+            .windows
+            .get(&window)
+            .copied()
+            .and_then(|id| self.world.entity(id).ok())
+            && matches!(
+                data.get::<&SurfaceRole>().as_deref(),
+                None | Some(SurfaceRole::Toplevel(None))
+            )
+        {
+            let mut win = data.get::<&mut WindowData>().unwrap();
+            if !win.attrs.override_redirect {
+                win.pending_fullscreen = match (state, win.pending_fullscreen) {
+                    (SetState::Toggle, Some(SetState::Toggle)) => None,
+                    (SetState::Toggle, Some(SetState::Add)) => Some(SetState::Remove),
+                    (SetState::Toggle, Some(SetState::Remove)) => Some(SetState::Add),
+                    _ => Some(state),
+                };
+                return;
+            }
+        }
+        self.with_toplevel(window, "fullscreen", |toplevel| match state {
+            SetState::Add => toplevel.toplevel.set_fullscreen(None),
+            SetState::Remove => toplevel.toplevel.unset_fullscreen(),
+            SetState::Toggle => {
+                if toplevel.fullscreen {
+                    toplevel.toplevel.unset_fullscreen()
+                } else {
+                    toplevel.toplevel.set_fullscreen(None)
                 }
             }
         });
@@ -1728,19 +1752,23 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
     fn create_role_window(&mut self, window: x::Window, entity: Entity) -> bool {
         let mut popup_for = None;
         let mut fullscreen = false;
-        let (surface, role_kind, dims) = {
+        let (surface, role_kind, dims, pending_fullscreen) = {
             let data = self.world.entity(entity).unwrap();
             let surface_ref = data.get::<&client::wl_surface::WlSurface>().unwrap();
             let surface = (*surface_ref).clone();
             drop(surface_ref);
-            let window_data = data.get::<&WindowData>().unwrap();
+            let mut window_data = data.get::<&mut WindowData>().unwrap();
             let role_kind = window_data.attrs.role;
             let dims = window_data.attrs.dims;
             if role_kind.is_popup() {
                 popup_for = self.last_hovered.or(self.last_focused_toplevel);
             }
-            drop(window_data);
-            (surface, role_kind, dims)
+            (
+                surface,
+                role_kind,
+                dims,
+                window_data.pending_fullscreen.take(),
+            )
         };
 
         let notification_output = if role_kind == WindowRole::Notification {
@@ -1812,6 +1840,14 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             let data = self.create_popup(entity, xdg_surface, parent);
             (SurfaceRole::Popup(Some(data)), false)
         } else {
+            if role_kind != WindowRole::Notification {
+                fullscreen = match pending_fullscreen {
+                    Some(SetState::Add) => true,
+                    Some(SetState::Remove) => false,
+                    Some(SetState::Toggle) => !fullscreen,
+                    None => fullscreen,
+                };
+            }
             let data = self.create_toplevel(entity, xdg_surface, fullscreen, splash);
             (
                 SurfaceRole::Toplevel(Some(data)),

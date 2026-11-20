@@ -1627,6 +1627,25 @@ fn override_redirect_window_after_toplevel_close() {
 }
 
 #[test]
+fn fullscreen_request_before_wayland_role_is_applied_at_map() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let win = Window::new(1);
+    let (buffer, surface) = comp.create_surface();
+    f.new_window(win, false, WindowData::default());
+    f.satellite
+        .request_net_wm_state(win, Some(SetState::Add), None);
+    f.map_window(&comp, win, &surface.obj, &buffer);
+    let id = f.check_new_surface();
+    f.run();
+    let data = f.testwl.get_surface_data(id).unwrap();
+    assert!(
+        data.toplevel()
+            .states
+            .contains(&xdg_toplevel::State::Fullscreen)
+    );
+}
+
+#[test]
 fn fullscreen() {
     let (mut f, comp) = TestFixture::new_with_compositor();
     let win = Window::new(1);
