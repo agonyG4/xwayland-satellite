@@ -548,7 +548,11 @@ impl XState {
                     // back to its window instead.
                     if let Some(window) = server_state.connection.damaged_window(e.damage()) {
                         let geometry = e.geometry();
-                        server_state.window_damaged(window, geometry.width, geometry.height);
+                        server_state.window_damaged(
+                            window,
+                            e.area(),
+                            (geometry.width, geometry.height),
+                        );
                     }
                 }
                 xcb::Event::RandR(xcb::randr::Event::Notify(e))

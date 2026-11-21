@@ -8,10 +8,12 @@
 //! them without ever finishing, and the window shows stale content that jumps between sizes.
 //!
 //! While a resize is in progress, satellite therefore applies a new size only after the client
-//! has drawn at the previous one. Resizing a window makes the X server report damage for the
-//! window at its new size by itself; the next damage report at that size comes from the client
-//! drawing. Configures that arrive in the meantime are held back unacked, and only the newest one
-//! is applied. A client that does not draw is waited on for at most [`RESIZE_PAINT_TIMEOUT`].
+//! has drawn a whole frame at the previous one, seen as a damage report covering exactly the
+//! window at that size. The X server's own damage for a resize never matches it: it covers the
+//! old size plus the newly exposed strips. Steam also keeps presenting frames at the size it had
+//! before (its renderer lags a step behind), which don't count either. Configures that arrive in
+//! the meantime are held back unacked, and only the newest one is applied. A client that does not
+//! draw is waited on for at most [`RESIZE_PAINT_TIMEOUT`].
 
 use super::event::SurfaceEvents;
 use super::*;
@@ -47,8 +49,6 @@ pub(super) struct ResizeThrottle {
 struct AwaitingPaint {
     width: u16,
     height: u16,
-    /// The damage the X server reports for the resize itself has been seen.
-    resize_damage_seen: bool,
     deadline: Instant,
 }
 
@@ -102,13 +102,13 @@ impl<C: XConnection> ServerState<C> {
         throttle.awaiting = (throttle.tracking && step.size_changed).then(|| AwaitingPaint {
             width: step.width,
             height: step.height,
-            resize_damage_seen: false,
             deadline: Instant::now() + RESIZE_PAINT_TIMEOUT,
         });
     }
 
-    /// Handles a damage report for `window`, whose size at the time was `width`x`height`.
-    pub fn window_damaged(&mut self, window: x::Window, width: u16, height: u16) {
+    /// Handles a damage report for `window`: `area` is the damaged rectangle and `size` the
+    /// window's size at the time.
+    pub fn window_damaged(&mut self, window: x::Window, area: x::Rectangle, size: (u16, u16)) {
         let Some(&entity) = self.windows.get(&window) else {
             return;
         };
@@ -119,18 +119,19 @@ impl<C: XConnection> ServerState<C> {
             let Some(awaiting) = throttle.awaiting.as_mut() else {
                 return;
             };
-            if (awaiting.width, awaiting.height) != (width, height) {
-                return;
-            }
-            if !awaiting.resize_damage_seen {
-                awaiting.resize_damage_seen = true;
+            let whole_frame = (area.x, area.y, area.width, area.height)
+                == (0, 0, awaiting.width, awaiting.height);
+            if !whole_frame || size != (awaiting.width, awaiting.height) {
                 return;
             }
             throttle.awaiting = None;
             throttle.held_serial.take()
         };
         if let Some(serial) = held {
-            trace!("{window:?} drew at {width}x{height}, applying held configure {serial}");
+            trace!(
+                "{window:?} drew at {}x{}, applying held configure {serial}",
+                size.0, size.1
+            );
             SurfaceEvents::apply_xdg_configure(entity, serial, self);
         }
     }

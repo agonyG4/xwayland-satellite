@@ -2821,14 +2821,34 @@ fn interactive_resize_waits_for_the_client_to_draw() {
     assert_eq!(f.x_size(window), (200, 200));
     assert_eq!(f.last_acked(surface), Some(first));
 
-    // Damage from an older size and the server's own damage for the resize don't count.
-    f.satellite.window_damaged(window, 100, 100);
-    f.satellite.window_damaged(window, 200, 200);
+    let rect = |x, y, width, height| x::Rectangle {
+        x,
+        y,
+        width,
+        height,
+    };
+    // The server's own damage for growing from 100x100 (old area plus exposed strips), a frame
+    // the client still drew at its previous size, and a partial redraw don't count.
+    f.satellite
+        .window_damaged(window, rect(0, 0, 100, 100), (200, 200));
+    f.satellite
+        .window_damaged(window, rect(100, 0, 100, 100), (200, 200));
+    f.satellite
+        .window_damaged(window, rect(0, 100, 200, 100), (200, 200));
+    f.satellite
+        .window_damaged(window, rect(0, 0, 100, 100), (200, 200));
+    f.satellite
+        .window_damaged(window, rect(1, 20, 198, 150), (200, 200));
+    // Nor does a whole frame reported against an older window size.
+    f.satellite
+        .window_damaged(window, rect(0, 0, 200, 200), (100, 100));
     f.run();
     assert_eq!(f.x_size(window), (200, 200));
+    assert_eq!(f.last_acked(surface), Some(first));
 
-    // The client drew: only the newest held size is applied.
-    f.satellite.window_damaged(window, 200, 200);
+    // The client drew a whole frame at 200x200: only the newest held size is applied.
+    f.satellite
+        .window_damaged(window, rect(0, 0, 200, 200), (200, 200));
     f.run();
     f.run();
     assert_eq!(f.x_size(window), (320, 320));
