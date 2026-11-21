@@ -114,6 +114,7 @@ pub struct XState {
     dnd: DndState,
     settings: Settings,
     max_req_bytes: usize,
+    damage_available: bool,
 }
 
 impl XState {
@@ -128,7 +129,7 @@ impl XState {
                     xcb::Extension::XFixes,
                     xcb::Extension::Res,
                 ],
-                &[],
+                &[xcb::Extension::Damage],
             )
             .unwrap(),
         );
@@ -165,6 +166,20 @@ impl XState {
                 enable: xcb::randr::NotifyMask::RESOURCE_CHANGE,
             })
             .unwrap();
+
+        // Damage reports pace interactive resizes (see server::resize_throttle).
+        let damage_available = connection
+            .active_extensions()
+            .any(|ext| ext == xcb::Extension::Damage)
+            && connection
+                .wait_for_reply(connection.send_request(&xcb::damage::QueryVersion {
+                    client_major_version: 1,
+                    client_minor_version: 1,
+                }))
+                .is_ok();
+        if !damage_available {
+            warn!("X Damage extension unavailable, interactive resizes will not be paced");
+        }
 
         // negotiate xfixes version
         let reply = connection
@@ -235,6 +250,7 @@ impl XState {
             dnd: DndState::default(),
             settings,
             max_req_bytes,
+            damage_available,
         };
         r.create_ewmh_window();
         r.set_xsettings_owner();
@@ -253,7 +269,11 @@ impl XState {
         &self,
         server_state: super::EarlyServerState,
     ) -> super::RealServerState {
-        let mut c = RealConnection::new(self.connection.clone(), self.atoms.clone());
+        let mut c = RealConnection::new(
+            self.connection.clone(),
+            self.atoms.clone(),
+            self.damage_available,
+        );
         c.update_outputs(self.root);
         server_state.upgrade_connection(c)
     }
@@ -523,6 +543,14 @@ impl XState {
                     self.handle_client_message(e, server_state);
                 }
                 xcb::Event::X(x::Event::MappingNotify(_)) => {}
+                xcb::Event::Damage(xcb::damage::Event::Notify(e)) => {
+                    // The event's drawable accessor is private in xcb, so map the damage object
+                    // back to its window instead.
+                    if let Some(window) = server_state.connection.damaged_window(e.damage()) {
+                        let geometry = e.geometry();
+                        server_state.window_damaged(window, geometry.width, geometry.height);
+                    }
+                }
                 xcb::Event::RandR(xcb::randr::Event::Notify(e))
                     if matches!(e.u(), xcb::randr::NotifyData::Rc(_)) =>
                 {
@@ -1381,15 +1409,25 @@ pub struct RealConnection {
     connection: Rc<xcb::Connection>,
     outputs: HashMap<String, xcb::randr::Output>,
     primary_output: xcb::randr::Output,
+    damage_available: bool,
+    damage: HashMap<x::Window, xcb::damage::Damage>,
 }
 
 impl RealConnection {
-    fn new(connection: Rc<xcb::Connection>, atoms: Atoms) -> Self {
+    fn damaged_window(&self, damage: xcb::damage::Damage) -> Option<x::Window> {
+        self.damage
+            .iter()
+            .find_map(|(window, d)| (*d == damage).then_some(*window))
+    }
+
+    fn new(connection: Rc<xcb::Connection>, atoms: Atoms, damage_available: bool) -> Self {
         Self {
             atoms,
             connection,
             outputs: Default::default(),
             primary_output: Xid::none(),
+            damage_available,
+            damage: Default::default(),
         }
     }
 
@@ -1458,6 +1496,38 @@ impl XConnection for RealConnection {
             }),
             return false
         );
+        true
+    }
+
+    fn set_damage_tracking(&mut self, window: x::Window, enabled: bool) -> bool {
+        if !self.damage_available {
+            return false;
+        }
+        if !enabled {
+            if let Some(damage) = self.damage.remove(&window) {
+                // The damage object is already gone if the window was destroyed.
+                let _ = self
+                    .connection
+                    .send_and_check_request(&xcb::damage::Destroy { damage });
+            }
+            return true;
+        }
+        if self.damage.contains_key(&window) {
+            return true;
+        }
+        let damage = self.connection.generate_id();
+        if let Err(e) = self
+            .connection
+            .send_and_check_request(&xcb::damage::Create {
+                damage,
+                drawable: x::Drawable::Window(window),
+                level: xcb::damage::ReportLevel::RawRectangles,
+            })
+        {
+            debug!("could not track damage of {window:?}: {e:?}");
+            return false;
+        }
+        self.damage.insert(window, damage);
         true
     }
 

@@ -3,11 +3,13 @@ mod decoration;
 mod dispatch;
 pub(crate) mod dnd;
 mod event;
+mod resize_throttle;
 pub(crate) mod selection;
 #[cfg(test)]
 mod tests;
 
 use self::event::*;
+use self::resize_throttle::ResizeStep;
 use crate::xstate::{
     Decorations, MoveResizeDirection, SetState, WindowDims, WindowRole, WmHints, WmName,
     WmNormalHints,
@@ -306,6 +308,8 @@ struct ToplevelData {
     xdg: XdgSurfaceData,
     fullscreen: bool,
     maximized: bool,
+    /// The last configure carried the `resizing` state (an interactive resize is in progress).
+    resizing: bool,
     decoration: decoration::DecorationsData,
 }
 
@@ -541,6 +545,9 @@ impl<S: X11Selection> XConnection for NoConnection<S> {
     }
     fn set_window_dims(&mut self, _: x::Window, _: crate::server::PendingSurfaceState) -> bool {
         debug!("could not set window dimensions without XWayland initialized");
+        false
+    }
+    fn set_damage_tracking(&mut self, _: x::Window, _: bool) -> bool {
         false
     }
 }
@@ -2012,6 +2019,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             toplevel,
             fullscreen: false,
             maximized: false,
+            resizing: false,
             decoration: DecorationsData {
                 wl: wl_decoration,
                 satellite: sat_decoration,

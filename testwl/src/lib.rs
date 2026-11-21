@@ -123,6 +123,14 @@ pub struct SurfaceData {
 }
 
 impl SurfaceData {
+    pub fn xdg_mut(&mut self) -> &mut XdgSurfaceData {
+        match self.role.as_mut().expect("Surface missing role") {
+            SurfaceRole::Toplevel(t) => &mut t.xdg,
+            SurfaceRole::Popup(p) => &mut p.xdg,
+            _ => panic!("surface doesn't have an XdgSurface"),
+        }
+    }
+
     pub fn xdg(&self) -> &XdgSurfaceData {
         match self.role.as_ref().expect("Surface missing role") {
             SurfaceRole::Toplevel(t) => &t.xdg,
@@ -230,6 +238,7 @@ pub const KEYBOARD_INTERACTIVITY_NONE: u32 = 0;
 pub struct XdgSurfaceData {
     pub surface: XdgSurface,
     pub last_configure_serial: u32,
+    pub last_acked_serial: Option<u32>,
 }
 
 impl XdgSurfaceData {
@@ -237,6 +246,7 @@ impl XdgSurfaceData {
         Self {
             surface,
             last_configure_serial: 0,
+            last_acked_serial: None,
         }
     }
 
@@ -1924,6 +1934,7 @@ impl Dispatch<XdgSurface, SurfaceId> for State {
             xdg_surface::Request::AckConfigure { serial } => {
                 let data = state.surfaces.get_mut(surface_id).unwrap();
                 assert!(data.xdg().last_configure_serial >= serial);
+                data.xdg_mut().last_acked_serial = Some(serial);
             }
             xdg_surface::Request::Destroy => {
                 let data = state.surfaces.get_mut(surface_id).unwrap();

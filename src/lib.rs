@@ -18,6 +18,9 @@ pub trait XConnection: Sized + 'static {
     type X11Selection: X11Selection;
 
     fn set_window_dims(&mut self, window: x::Window, dims: PendingSurfaceState) -> bool;
+    /// Enables or disables damage reports for `window`, used to pace interactive resizes.
+    /// Returns whether damage reports are available.
+    fn set_damage_tracking(&mut self, window: x::Window, enabled: bool) -> bool;
     fn set_net_wm_state(&mut self, window: x::Window, fullscreen: bool, maximized: bool);
     fn focus_window(&mut self, window: x::Window, output_name: Option<String>);
     fn send_take_focus(&mut self, window: x::Window);
@@ -177,7 +180,15 @@ pub fn main(mut data: impl RunData) -> Option<()> {
     ];
 
     loop {
-        match poll(&mut fds, None) {
+        // A held resize configure has to be applied when its client fails to draw in time.
+        let timeout = server_state.resize_throttle_deadline().map(|deadline| {
+            let wait = deadline.saturating_duration_since(std::time::Instant::now());
+            Timespec {
+                tv_sec: wait.as_secs() as i64,
+                tv_nsec: wait.subsec_nanos() as _,
+            }
+        });
+        match poll(&mut fds, timeout.as_ref()) {
             Ok(_) => {
                 if !fds[3].revents().is_empty() {
                     let status = xwayland_exit_code(&mut quit_rx);
@@ -227,6 +238,7 @@ pub fn main(mut data: impl RunData) -> Option<()> {
 
     loop {
         xstate.handle_events(&mut server_state);
+        server_state.expire_resize_throttles(std::time::Instant::now());
 
         display.dispatch_clients(&mut *server_state).unwrap();
         server_state.run();

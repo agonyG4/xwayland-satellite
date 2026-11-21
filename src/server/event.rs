@@ -283,11 +283,27 @@ impl SurfaceEvents {
         target: Entity,
         state: &mut ServerState<C>,
     ) {
-        let state = &mut state.inner;
         let xdg_surface::Event::Configure { serial } = event else {
             unreachable!();
         };
 
+        if state.hold_resize_configure(target, serial) {
+            return;
+        }
+        Self::apply_xdg_configure(target, serial, state);
+    }
+
+    /// Acks the xdg configure `serial` and applies its pending size to the X window.
+    ///
+    /// Configures held back by the resize throttle come through here once the client has drawn
+    /// at the previous size, so acking the newest serial also covers the ones that were skipped.
+    pub(super) fn apply_xdg_configure<C: XConnection>(
+        target: Entity,
+        serial: u32,
+        outer: &mut ServerState<C>,
+    ) {
+        let mut resize_step = None;
+        let state = &mut outer.inner;
         let data = state.world.entity(target).unwrap();
         let mut xdg = hecs::RefMut::map(data.get::<&mut SurfaceRole>().unwrap(), |r| {
             r.xdg_mut().unwrap()
@@ -336,6 +352,17 @@ impl SurfaceEvents {
                 data.get::<&WlSurface>().unwrap().id(),
             );
 
+            if let SurfaceRole::Toplevel(Some(toplevel)) = role {
+                let old = window_data.attrs.dims;
+                resize_step = Some(ResizeStep {
+                    window,
+                    resizing: toplevel.resizing,
+                    size_changed: (old.width, old.height) != (width, height),
+                    width,
+                    height,
+                });
+            }
+
             window_data.attrs.dims = WindowDims {
                 x: x as i16,
                 y: y as i16,
@@ -377,6 +404,10 @@ impl SurfaceEvents {
         }
         surface.commit();
         cmd.run_on(&mut state.world);
+
+        if let Some(step) = resize_step {
+            outer.note_resize_configure_applied(target, step);
+        }
     }
 
     fn toplevel_event<C: XConnection>(
@@ -404,6 +435,8 @@ impl SurfaceEvents {
                         states.contains(&(u32::from(xdg_toplevel::State::Fullscreen) as u8));
                     toplevel.maximized =
                         states.contains(&(u32::from(xdg_toplevel::State::Maximized) as u8));
+                    toplevel.resizing =
+                        states.contains(&(u32::from(xdg_toplevel::State::Resizing) as u8));
                     // Rewrite the whole _NET_WM_STATE whenever either bit changes, since it has to
                     // list every active state, not just the one that changed.
                     if toplevel.fullscreen != prev_fs || toplevel.maximized != prev_max {

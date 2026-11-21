@@ -3,7 +3,7 @@ use crate::server::selection::{Primary, SelectionType};
 use crate::xstate::{SetState, WinSize, WmName};
 use crate::{XConnection, timespec_from_millis};
 use rustix::event::{PollFd, PollFlags, poll};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::os::fd::{AsRawFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
@@ -499,6 +499,7 @@ struct FakeXConnection {
     send_take_focus_window: Option<Window>,
     windows: HashMap<Window, WindowData>,
     set_window_dims_counter: usize,
+    damage_tracked: HashSet<Window>,
 }
 
 impl FakeXConnection {
@@ -562,6 +563,15 @@ impl super::XConnection for FakeXConnection {
             height: state.height as _,
         };
         self.set_window_dims_counter += 1;
+        true
+    }
+
+    fn set_damage_tracking(&mut self, window: Window, enabled: bool) -> bool {
+        if enabled {
+            self.damage_tracked.insert(window);
+        } else {
+            self.damage_tracked.remove(&window);
+        }
         true
     }
 
@@ -2757,6 +2767,120 @@ fn reconfigure_toplevel() {
     f.run();
 
     f.assert_window_dimensions(toplevel, surface, final_dims);
+}
+
+impl TestFixture<FakeXConnection> {
+    #[track_caller]
+    fn resize_configure(&mut self, surface: testwl::SurfaceId, size: i32, resizing: bool) -> u32 {
+        let mut states = vec![xdg_toplevel::State::Activated];
+        if resizing {
+            states.push(xdg_toplevel::State::Resizing);
+        }
+        self.testwl.configure_toplevel(surface, size, size, states);
+        let serial = self
+            .testwl
+            .get_surface_data(surface)
+            .unwrap()
+            .xdg()
+            .last_configure_serial;
+        self.run();
+        self.run();
+        serial
+    }
+
+    #[track_caller]
+    fn x_size(&self, window: Window) -> (u16, u16) {
+        let dims = self.connection().window(window).dims;
+        (dims.width, dims.height)
+    }
+
+    #[track_caller]
+    fn last_acked(&self, surface: testwl::SurfaceId) -> Option<u32> {
+        self.testwl
+            .get_surface_data(surface)
+            .unwrap()
+            .xdg()
+            .last_acked_serial
+    }
+}
+
+#[test]
+fn interactive_resize_waits_for_the_client_to_draw() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let window = Window::new(1);
+    let (_, surface) = f.create_toplevel(&comp, window);
+
+    let first = f.resize_configure(surface, 200, true);
+    assert_eq!(f.x_size(window), (200, 200));
+    assert_eq!(f.last_acked(surface), Some(first));
+    assert!(f.connection().damage_tracked.contains(&window));
+
+    // The client has not drawn at 200x200 yet: newer sizes wait, unacked.
+    f.resize_configure(surface, 300, true);
+    let newest = f.resize_configure(surface, 320, true);
+    assert_eq!(f.x_size(window), (200, 200));
+    assert_eq!(f.last_acked(surface), Some(first));
+
+    // Damage from an older size and the server's own damage for the resize don't count.
+    f.satellite.window_damaged(window, 100, 100);
+    f.satellite.window_damaged(window, 200, 200);
+    f.run();
+    assert_eq!(f.x_size(window), (200, 200));
+
+    // The client drew: only the newest held size is applied.
+    f.satellite.window_damaged(window, 200, 200);
+    f.run();
+    f.run();
+    assert_eq!(f.x_size(window), (320, 320));
+    assert_eq!(f.last_acked(surface), Some(newest));
+}
+
+#[test]
+fn ending_an_interactive_resize_applies_at_once() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let window = Window::new(1);
+    let (_, surface) = f.create_toplevel(&comp, window);
+
+    f.resize_configure(surface, 200, true);
+    f.resize_configure(surface, 300, true);
+    assert_eq!(f.x_size(window), (200, 200));
+
+    let last = f.resize_configure(surface, 310, false);
+    assert_eq!(f.x_size(window), (310, 310));
+    assert_eq!(f.last_acked(surface), Some(last));
+    assert!(!f.connection().damage_tracked.contains(&window));
+    assert!(f.satellite.resize_throttle_deadline().is_none());
+
+    // Without a resize in progress nothing is held.
+    let next = f.resize_configure(surface, 400, false);
+    assert_eq!(f.x_size(window), (400, 400));
+    assert_eq!(f.last_acked(surface), Some(next));
+}
+
+#[test]
+fn interactive_resize_stops_waiting_for_a_client_that_does_not_draw() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let window = Window::new(1);
+    let (_, surface) = f.create_toplevel(&comp, window);
+
+    f.resize_configure(surface, 200, true);
+    let held = f.resize_configure(surface, 300, true);
+    assert_eq!(f.x_size(window), (200, 200));
+
+    let deadline = f
+        .satellite
+        .resize_throttle_deadline()
+        .expect("a held configure has a deadline");
+    f.satellite
+        .expire_resize_throttles(deadline - std::time::Duration::from_millis(1));
+    f.run();
+    assert_eq!(f.x_size(window), (200, 200));
+
+    f.satellite.expire_resize_throttles(deadline);
+    f.run();
+    f.run();
+    assert_eq!(f.x_size(window), (300, 300));
+    assert_eq!(f.last_acked(surface), Some(held));
 }
 
 type EventMatcher<'a, Event> = Box<dyn FnMut(&Event) -> bool + 'a>;
