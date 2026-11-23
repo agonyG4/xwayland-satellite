@@ -360,6 +360,32 @@ impl XState {
             .unwrap();
     }
 
+    fn send_configure_notify(
+        &self,
+        window: x::Window,
+        dims: WindowDims,
+        border_width: u16,
+    ) -> XResult<()> {
+        let notify = x::ConfigureNotifyEvent::new(
+            window,
+            window,
+            x::WINDOW_NONE,
+            dims.x,
+            dims.y,
+            dims.width,
+            dims.height,
+            border_width,
+            false,
+        );
+        self.connection.send_and_check_request(&x::SendEvent {
+            propagate: false,
+            destination: x::SendEventDest::Window(window),
+            event_mask: x::EventMask::STRUCTURE_NOTIFY,
+            event: &notify,
+        })?;
+        Ok(())
+    }
+
     pub fn handle_events(&mut self, server_state: &mut super::RealServerState) -> bool {
         macro_rules! unwrap_or_skip_bad_window_cont {
             ($err:expr) => {
@@ -518,24 +544,10 @@ impl XState {
                     // resize is already further ahead. Keep compositor authority
                     // and answer the denied request with the current X geometry.
                     if let Some(dims) = server_state.compositor_resize_geometry(e.window()) {
-                        let notify = x::ConfigureNotifyEvent::new(
+                        unwrap_or_skip_bad_window_cont!(self.send_configure_notify(
                             e.window(),
-                            e.window(),
-                            x::WINDOW_NONE,
-                            dims.x,
-                            dims.y,
-                            dims.width,
-                            dims.height,
-                            0,
-                            false,
-                        );
-                        unwrap_or_skip_bad_window_cont!(self.connection.send_and_check_request(
-                            &x::SendEvent {
-                                propagate: false,
-                                destination: x::SendEventDest::Window(e.window()),
-                                event_mask: x::EventMask::STRUCTURE_NOTIFY,
-                                event: &notify,
-                            }
+                            dims,
+                            0
                         ));
                         continue;
                     }
@@ -556,6 +568,41 @@ impl XState {
                     }
                     if mask.contains(x::ConfigWindowMask::HEIGHT) {
                         list.push(x::ConfigWindow::Height(e.height().into()));
+                    }
+
+                    let geometry = unwrap_or_skip_bad_window_cont!(self.connection.wait_for_reply(
+                        self.connection.send_request(&x::GetGeometry {
+                            drawable: x::Drawable::Window(e.window()),
+                        })
+                    ));
+                    let unchanged = list.iter().all(|value| match *value {
+                        x::ConfigWindow::X(x) => x == i32::from(geometry.x()),
+                        x::ConfigWindow::Y(y) => y == i32::from(geometry.y()),
+                        x::ConfigWindow::Width(width) => width == u32::from(geometry.width()),
+                        x::ConfigWindow::Height(height) => height == u32::from(geometry.height()),
+                        _ => false,
+                    });
+                    if unchanged {
+                        // ICCCM requires a reply even when the X server has no change to report.
+                        let border_width = if mask.contains(x::ConfigWindowMask::BORDER_WIDTH) {
+                            e.border_width()
+                        } else {
+                            geometry.border_width()
+                        };
+                        let border_delta =
+                            geometry.border_width().wrapping_sub(border_width) as i16;
+                        let dims = WindowDims {
+                            x: geometry.x().wrapping_add(border_delta),
+                            y: geometry.y().wrapping_add(border_delta),
+                            width: geometry.width(),
+                            height: geometry.height(),
+                        };
+                        unwrap_or_skip_bad_window_cont!(self.send_configure_notify(
+                            e.window(),
+                            dims,
+                            border_width
+                        ));
+                        continue;
                     }
 
                     unwrap_or_skip_bad_window_cont!(self.connection.send_and_check_request(

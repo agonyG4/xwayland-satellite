@@ -974,6 +974,53 @@ fn steam_notification_wm_name_fallback_maps_popup_menu_window_to_layer_shell() {
 }
 
 #[test]
+fn same_size_configure_after_fullscreen_exit_reports_unchanged_geometry() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let window = connection.new_window(connection.root, 0, 0, 640, 480, false);
+    let surface = f.map_as_toplevel(&mut connection, window);
+
+    f.testwl
+        .configure_toplevel(surface, 640, 480, vec![xdg_toplevel::State::Fullscreen]);
+    f.wait_and_dispatch();
+    f.testwl.configure_toplevel(surface, 640, 480, vec![]);
+    f.wait_and_dispatch();
+
+    connection
+        .send_and_check_request(&x::ChangeWindowAttributes {
+            window,
+            value_list: &[x::Cw::EventMask(x::EventMask::STRUCTURE_NOTIFY)],
+        })
+        .unwrap();
+    connection
+        .send_and_check_request(&x::ConfigureWindow {
+            window,
+            value_list: &[
+                x::ConfigWindow::X(3),
+                x::ConfigWindow::Y(29),
+                x::ConfigWindow::Width(640),
+                x::ConfigWindow::Height(480),
+            ],
+        })
+        .unwrap();
+
+    let event = connection.await_event();
+    let xcb::Event::X(x::Event::ConfigureNotify(event)) = event else {
+        panic!("Expected a ConfigureNotify, got {event:?}");
+    };
+    assert_ne!(
+        event.response_type() & 0x80,
+        0,
+        "expected a synthetic event"
+    );
+    assert_eq!(event.window(), window);
+    assert_eq!(
+        (event.x(), event.y(), event.width(), event.height()),
+        (0, 0, 640, 480)
+    );
+}
+
+#[test]
 fn toplevel_flow() {
     let mut f = Fixture::new();
     let mut connection = Connection::new(&f.display);
