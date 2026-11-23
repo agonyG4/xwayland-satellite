@@ -2815,11 +2815,11 @@ fn interactive_resize_waits_for_the_client_to_draw() {
     assert_eq!(f.last_acked(surface), Some(first));
     assert!(f.connection().damage_tracked.contains(&window));
 
-    // The client has not drawn at 200x200 yet: newer sizes wait, unacked.
+    // Newer sizes are previewed immediately, while the X client stays at 200x200.
     f.resize_configure(surface, 300, true);
     let newest = f.resize_configure(surface, 320, true);
     assert_eq!(f.x_size(window), (200, 200));
-    assert_eq!(f.last_acked(surface), Some(first));
+    assert_eq!(f.last_acked(surface), Some(newest));
 
     let rect = |x, y, width, height| x::Rectangle {
         x,
@@ -2844,7 +2844,7 @@ fn interactive_resize_waits_for_the_client_to_draw() {
         .window_damaged(window, rect(0, 0, 200, 200), (100, 100));
     f.run();
     assert_eq!(f.x_size(window), (200, 200));
-    assert_eq!(f.last_acked(surface), Some(first));
+    assert_eq!(f.last_acked(surface), Some(newest));
 
     // The client drew a whole frame at 200x200: only the newest held size is applied.
     f.satellite
@@ -2853,6 +2853,122 @@ fn interactive_resize_waits_for_the_client_to_draw() {
     f.run();
     assert_eq!(f.x_size(window), (320, 320));
     assert_eq!(f.last_acked(surface), Some(newest));
+}
+
+#[test]
+fn held_resize_updates_the_visual_size_before_the_client_draws() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let window = Window::new(1);
+    let (_, surface) = f.create_toplevel(&comp, window);
+    f.resize_configure(surface, 200, true);
+    let latest = f.resize_configure(surface, 320, true);
+
+    assert_eq!(f.x_size(window), (200, 200));
+    let data = f.testwl.get_surface_data(surface).unwrap();
+    let viewport = data.viewport.as_ref().unwrap();
+    assert_eq!((viewport.width, viewport.height), (320, 320));
+    assert_eq!(f.last_acked(surface), Some(latest));
+}
+
+#[test]
+fn released_resize_keeps_its_geometry_until_the_final_frame_is_drawn() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let window = Window::new(1);
+    let (_, surface) = f.create_toplevel(&comp, window);
+    f.resize_configure(surface, 200, true);
+    f.resize_configure(surface, 310, false);
+    f.reconfigure_window(
+        window,
+        WindowDims {
+            x: 0,
+            y: 0,
+            width: 310,
+            height: 310,
+        },
+        false,
+    );
+
+    assert!(f.satellite.compositor_resize_geometry(window).is_some());
+    f.satellite.window_damaged(
+        window,
+        x::Rectangle {
+            x: 0,
+            y: 0,
+            width: 200,
+            height: 200,
+        },
+        (310, 310),
+    );
+    assert!(f.satellite.compositor_resize_geometry(window).is_some());
+    f.satellite.window_damaged(
+        window,
+        x::Rectangle {
+            x: 0,
+            y: 0,
+            width: 310,
+            height: 310,
+        },
+        (310, 310),
+    );
+    assert!(f.satellite.compositor_resize_geometry(window).is_none());
+    assert!(!f.connection().damage_tracked.contains(&window));
+}
+
+#[test]
+fn released_resize_eventually_releases_an_unresponsive_client() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let window = Window::new(1);
+    let (_, surface) = f.create_toplevel(&comp, window);
+    f.resize_configure(surface, 200, true);
+    f.resize_configure(surface, 310, false);
+    f.reconfigure_window(
+        window,
+        WindowDims {
+            x: 0,
+            y: 0,
+            width: 310,
+            height: 310,
+        },
+        false,
+    );
+    let deadline = f.satellite.resize_throttle_deadline().unwrap();
+    f.satellite
+        .expire_resize_throttles(deadline - std::time::Duration::from_millis(1));
+    assert!(f.satellite.compositor_resize_geometry(window).is_some());
+    f.satellite.expire_resize_throttles(deadline);
+    assert!(f.satellite.compositor_resize_geometry(window).is_none());
+    assert!(!f.connection().damage_tracked.contains(&window));
+    assert!(f.satellite.resize_throttle_deadline().is_none());
+}
+
+#[test]
+fn held_resize_preview_preserves_fractional_scale_and_titlebar_height() {
+    let mut f = TestFixture::new_pre_connect(|testwl| {
+        testwl.enable_fractional_scale();
+    });
+    let comp = f.compositor();
+    let (_, output) = f.new_output(0, 0);
+    let window = Window::new(1);
+    let (_, surface) = f.create_toplevel(&comp, window);
+    f.testwl.move_surface_to_output(surface, &output);
+    f.testwl
+        .force_decoration_mode(surface, zxdg_toplevel_decoration_v1::Mode::ClientSide);
+    f.testwl
+        .get_surface_data(surface)
+        .unwrap()
+        .fractional
+        .as_ref()
+        .unwrap()
+        .preferred_scale(180);
+    f.run();
+    f.run();
+
+    f.resize_configure(surface, 200, true);
+    f.resize_configure(surface, 320, true);
+    assert_eq!(f.x_size(window), (300, 262));
+    let data = f.testwl.get_surface_data(surface).unwrap();
+    let viewport = data.viewport.as_ref().unwrap();
+    assert_eq!((viewport.width, viewport.height), (320, 295));
 }
 
 #[test]
@@ -2868,6 +2984,18 @@ fn ending_an_interactive_resize_applies_at_once() {
     let last = f.resize_configure(surface, 310, false);
     assert_eq!(f.x_size(window), (310, 310));
     assert_eq!(f.last_acked(surface), Some(last));
+    assert!(f.connection().damage_tracked.contains(&window));
+    assert!(f.satellite.resize_throttle_deadline().is_some());
+    f.satellite.window_damaged(
+        window,
+        x::Rectangle {
+            x: 0,
+            y: 0,
+            width: 310,
+            height: 310,
+        },
+        (310, 310),
+    );
     assert!(!f.connection().damage_tracked.contains(&window));
     assert!(f.satellite.resize_throttle_deadline().is_none());
 
@@ -2927,6 +3055,16 @@ fn final_resize_notification_allows_subsequent_client_geometry() {
             height: 310,
         },
         false,
+    );
+    f.satellite.window_damaged(
+        window,
+        x::Rectangle {
+            x: 0,
+            y: 0,
+            width: 310,
+            height: 310,
+        },
+        (310, 310),
     );
     assert!(f.satellite.compositor_resize_geometry(window).is_none());
 

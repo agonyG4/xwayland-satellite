@@ -7,13 +7,15 @@
 //! `_NET_WM_SYNC_REQUEST`) is resized hundreds of times a second, redoes its layout for most of
 //! them without ever finishing, and the window shows stale content that jumps between sizes.
 //!
-//! While a resize is in progress, satellite therefore applies a new size only after the client
+//! While a resize is in progress, satellite therefore applies a new X size only after the client
 //! has drawn a whole frame at the previous one, seen as a damage report covering exactly the
 //! window at that size. The X server's own damage for a resize never matches it: it covers the
 //! old size plus the newly exposed strips. Steam also keeps presenting frames at the size it had
 //! before (its renderer lags a step behind), which don't count either. Configures that arrive in
-//! the meantime are held back unacked, and only the newest one is applied. A client that does not
-//! draw is waited on for at most [`RESIZE_PAINT_TIMEOUT`].
+//! the meantime update the Wayland viewport immediately, stretching the current content to follow
+//! the pointer. Only the newest size is applied to X11. After release, compositor ownership lasts
+//! until the final frame is drawn, so a delayed client request cannot undo the user's resize.
+//! A client that does not draw is waited on for at most [`RESIZE_PAINT_TIMEOUT`].
 
 use super::event::SurfaceEvents;
 use super::*;
@@ -39,8 +41,10 @@ pub(super) struct ResizeStep {
 pub(super) struct ResizeThrottle {
     /// The size last applied, while the client has not drawn at it yet.
     awaiting: Option<AwaitingPaint>,
-    /// The newest configure held back while waiting for the client to draw.
+    /// The newest configure, already previewed and acked, awaiting an X resize.
     held_serial: Option<u32>,
+    /// The pointer was released; retain ownership until the final paint or timeout.
+    finishing: bool,
     /// Damage reports are enabled for the window.
     pub(super) tracking: bool,
 }
@@ -53,8 +57,7 @@ struct AwaitingPaint {
 }
 
 impl<C: XConnection> ServerState<C> {
-    /// Holds the configure `serial` back if the toplevel is being resized and the client has not
-    /// drawn at the size it was last given. Returns whether the configure was held.
+    /// Holds the X resize back if the client has not drawn at the last applied size.
     pub(super) fn hold_resize_configure(&mut self, target: Entity, serial: u32) -> bool {
         let resizing = self
             .world
@@ -80,30 +83,42 @@ impl<C: XConnection> ServerState<C> {
 
     /// Updates the throttle after a toplevel configure was acked and applied.
     pub(super) fn note_resize_configure_applied(&mut self, target: Entity, step: ResizeStep) {
-        if !step.resizing {
-            if let Ok(throttle) = self.world.remove_one::<ResizeThrottle>(target) {
-                if throttle.tracking {
-                    self.connection.set_damage_tracking(step.window, false);
-                }
-            }
+        let tracked = self.world.get::<&ResizeThrottle>(target).is_ok();
+        if !step.resizing && !tracked {
             return;
         }
 
-        if self.world.get::<&ResizeThrottle>(target).is_err() {
+        if !tracked {
             self.world
                 .insert_one(target, ResizeThrottle::default())
                 .unwrap();
         }
         let mut throttle = self.inner.world.get::<&mut ResizeThrottle>(target).unwrap();
         throttle.held_serial = None;
+        throttle.finishing = !step.resizing;
         if !throttle.tracking {
             throttle.tracking = self.connection.set_damage_tracking(step.window, true);
         }
-        throttle.awaiting = (throttle.tracking && step.size_changed).then(|| AwaitingPaint {
-            width: step.width,
-            height: step.height,
-            deadline: Instant::now() + RESIZE_PAINT_TIMEOUT,
-        });
+        if throttle.tracking && step.size_changed {
+            throttle.awaiting = Some(AwaitingPaint {
+                width: step.width,
+                height: step.height,
+                deadline: Instant::now() + RESIZE_PAINT_TIMEOUT,
+            });
+        }
+        let finished = throttle.finishing && throttle.awaiting.is_none();
+        drop(throttle);
+        if finished {
+            self.finish_resize_tracking(target, step.window);
+        }
+    }
+
+    fn finish_resize_tracking(&mut self, target: Entity, window: x::Window) {
+        if let Ok(throttle) = self.world.remove_one::<ResizeThrottle>(target)
+            && throttle.tracking
+        {
+            self.connection.set_damage_tracking(window, false);
+        }
     }
 
     /// Handles a damage report for `window`: `area` is the damaged rectangle and `size` the
@@ -112,7 +127,7 @@ impl<C: XConnection> ServerState<C> {
         let Some(&entity) = self.windows.get(&window) else {
             return;
         };
-        let held = {
+        let (held, finishing) = {
             let Ok(mut throttle) = self.world.get::<&mut ResizeThrottle>(entity) else {
                 return;
             };
@@ -125,14 +140,16 @@ impl<C: XConnection> ServerState<C> {
                 return;
             }
             throttle.awaiting = None;
-            throttle.held_serial.take()
+            (throttle.held_serial.take(), throttle.finishing)
         };
-        if let Some(serial) = held {
+        if finishing {
+            self.finish_resize_tracking(entity, window);
+        } else if let Some(serial) = held {
             trace!(
                 "{window:?} drew at {}x{}, applying held configure {serial}",
                 size.0, size.1
             );
-            SurfaceEvents::apply_xdg_configure(entity, serial, self);
+            SurfaceEvents::apply_xdg_configure(entity, None, self);
         }
     }
 
@@ -141,7 +158,7 @@ impl<C: XConnection> ServerState<C> {
         self.world
             .query::<&ResizeThrottle>()
             .iter()
-            .filter(|(_, throttle)| throttle.held_serial.is_some())
+            .filter(|(_, throttle)| throttle.held_serial.is_some() || throttle.finishing)
             .filter_map(|(_, throttle)| throttle.awaiting.as_ref().map(|a| a.deadline))
             .min()
     }
@@ -150,23 +167,32 @@ impl<C: XConnection> ServerState<C> {
     pub fn expire_resize_throttles(&mut self, now: Instant) {
         let expired = self
             .world
-            .query_mut::<&mut ResizeThrottle>()
+            .query_mut::<(&x::Window, &mut ResizeThrottle)>()
             .into_iter()
-            .filter(|(_, throttle)| {
-                throttle.held_serial.is_some()
+            .filter(|(_, (_, throttle))| {
+                (throttle.held_serial.is_some() || throttle.finishing)
                     && throttle
                         .awaiting
                         .as_ref()
                         .is_some_and(|a| a.deadline <= now)
             })
-            .map(|(entity, throttle)| {
+            .map(|(entity, (window, throttle))| {
                 throttle.awaiting = None;
-                (entity, throttle.held_serial.take().unwrap())
+                (
+                    entity,
+                    *window,
+                    throttle.held_serial.take(),
+                    throttle.finishing,
+                )
             })
             .collect::<Vec<_>>();
-        for (entity, serial) in expired {
-            debug!("client did not draw in time, applying held resize configure {serial}");
-            SurfaceEvents::apply_xdg_configure(entity, serial, self);
+        for (entity, window, serial, finishing) in expired {
+            if finishing {
+                self.finish_resize_tracking(entity, window);
+            } else if let Some(serial) = serial {
+                debug!("client did not draw in time, applying held resize configure {serial}");
+                SurfaceEvents::apply_xdg_configure(entity, None, self);
+            }
         }
     }
 }

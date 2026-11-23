@@ -288,18 +288,40 @@ impl SurfaceEvents {
         };
 
         if state.hold_resize_configure(target, serial) {
+            Self::preview_resize_configure(target, serial, state);
             return;
         }
-        Self::apply_xdg_configure(target, serial, state);
+        Self::apply_xdg_configure(target, Some(serial), state);
     }
 
-    /// Acks the xdg configure `serial` and applies its pending size to the X window.
-    ///
-    /// Configures held back by the resize throttle come through here once the client has drawn
-    /// at the previous size, so acking the newest serial also covers the ones that were skipped.
-    pub(super) fn apply_xdg_configure<C: XConnection>(
+    /// Acknowledge the compositor's geometry immediately, stretching the current
+    /// content while the X resize waits for the application to finish drawing.
+    fn preview_resize_configure<C: XConnection>(
         target: Entity,
         serial: u32,
+        state: &mut ServerState<C>,
+    ) {
+        let data = state.world.entity(target).unwrap();
+        let mut query = data.query::<(&mut SurfaceRole, &mut WindowData, &SurfaceScaleFactor)>();
+        let (role, window_data, scale_factor) = query.get().unwrap();
+        let xdg = role.xdg_mut().unwrap();
+        xdg.surface.ack_configure(serial);
+        if let Some(pending) = xdg.pending {
+            let dims = configured_window_geometry(pending, scale_factor.0, window_data, role);
+            window_data.resize_visual_size = Some((dims.width as u16, dims.height as u16));
+        }
+        drop(query);
+        update_surface_viewport(&state.world, state.world.query_one(target).unwrap());
+        data.get::<&client::wl_surface::WlSurface>()
+            .unwrap()
+            .commit();
+    }
+
+    /// Apply the pending size to the X window. Held resizes were already acked
+    /// when their visual preview was committed, so they pass no serial here.
+    pub(super) fn apply_xdg_configure<C: XConnection>(
+        target: Entity,
+        serial: Option<u32>,
         outer: &mut ServerState<C>,
     ) {
         let was_resizing = outer
@@ -312,7 +334,9 @@ impl SurfaceEvents {
         let mut xdg = hecs::RefMut::map(data.get::<&mut SurfaceRole>().unwrap(), |r| {
             r.xdg_mut().unwrap()
         });
-        xdg.surface.ack_configure(serial);
+        if let Some(serial) = serial {
+            xdg.surface.ack_configure(serial);
+        }
         xdg.configured = true;
 
         let pending = xdg.pending.take();
@@ -328,29 +352,14 @@ impl SurfaceEvents {
             let (scale_factor, window, window_data, role) = query.get().unwrap();
 
             let window = *window;
-            let x = (pending.x.max(0) as f64 * scale_factor.0) as i32 + window_data.output_offset.x;
-            let y = (pending.y.max(0) as f64 * scale_factor.0) as i32 + window_data.output_offset.y;
-            let width = if pending.width > 0 {
-                (pending.width as f64 * scale_factor.0) as u16
-            } else {
-                window_data.attrs.dims.width
-            };
-            let height = if pending.height > 0 {
-                let mut logical_height = pending.height;
-                if let SurfaceRole::Toplevel(Some(toplevel)) = role {
-                    if let Some(d) = &toplevel.decoration.satellite {
-                        let surface_width = (width as f64 / scale_factor.0).ceil() as i32;
-                        if d.will_draw_decorations(surface_width) {
-                            logical_height = (logical_height
-                                - DecorationsDataSatellite::TITLEBAR_HEIGHT)
-                                .max(DecorationsDataSatellite::TITLEBAR_HEIGHT);
-                        }
-                    }
-                }
-                (logical_height as f64 * scale_factor.0) as u16
-            } else {
-                window_data.attrs.dims.height
-            };
+            let pending = configured_window_geometry(pending, scale_factor.0, window_data, role);
+            let PendingSurfaceState {
+                x,
+                y,
+                width,
+                height,
+            } = pending;
+            let (width, height) = (width as u16, height as u16);
             debug!(
                 "configuring {} ({window:?}): {x}x{y}, {width}x{height}",
                 data.get::<&WlSurface>().unwrap().id(),
@@ -380,12 +389,7 @@ impl SurfaceEvents {
                 width,
                 height,
             };
-            let pending = PendingSurfaceState {
-                x,
-                y,
-                width: width as _,
-                height: height as _,
-            };
+            window_data.resize_visual_size = None;
             drop(query);
             state.world.insert_one(target, pending).unwrap();
             update_surface_viewport(&state.world, state.world.query_one(target).unwrap());
@@ -610,6 +614,38 @@ impl SurfaceEvents {
     }
 }
 
+fn configured_window_geometry(
+    pending: PendingSurfaceState,
+    scale: f64,
+    window: &WindowData,
+    role: &SurfaceRole,
+) -> PendingSurfaceState {
+    let width = if pending.width > 0 {
+        (pending.width as f64 * scale) as u16
+    } else {
+        window.attrs.dims.width
+    };
+    let height = if pending.height > 0 {
+        let mut logical_height = pending.height;
+        if let SurfaceRole::Toplevel(Some(toplevel)) = role
+            && let Some(d) = &toplevel.decoration.satellite
+            && d.will_draw_decorations((width as f64 / scale).ceil() as i32)
+        {
+            logical_height = (logical_height - DecorationsDataSatellite::TITLEBAR_HEIGHT)
+                .max(DecorationsDataSatellite::TITLEBAR_HEIGHT);
+        }
+        (logical_height as f64 * scale) as u16
+    } else {
+        window.attrs.dims.height
+    };
+    PendingSurfaceState {
+        x: (pending.x.max(0) as f64 * scale) as i32 + window.output_offset.x,
+        y: (pending.y.max(0) as f64 * scale) as i32 + window.output_offset.y,
+        width: width as i32,
+        height: height as i32,
+    }
+}
+
 type SurfaceViewportQuery<'a> = hecs::QueryOne<
     'a,
     (
@@ -628,8 +664,11 @@ pub(super) fn update_surface_viewport(world: &World, mut surface_query: SurfaceV
     let dims = &window_data.attrs.dims;
     let size_hints = &window_data.attrs.size_hints;
 
-    let width = (dims.width as f64 / scale_factor.0).ceil() as i32;
-    let height = (dims.height as f64 / scale_factor.0).ceil() as i32;
+    let (visual_width, visual_height) = window_data
+        .resize_visual_size
+        .unwrap_or((dims.width, dims.height));
+    let width = (visual_width as f64 / scale_factor.0).ceil() as i32;
+    let height = (visual_height as f64 / scale_factor.0).ceil() as i32;
     if width > 0 && height > 0 {
         viewport.set_destination(width, height);
     }

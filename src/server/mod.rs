@@ -146,6 +146,8 @@ struct WindowData {
     activation_token: Option<String>,
     /// Ignore older X11 size notifications until the latest interactive resize is observed.
     pending_configure_size: Option<(u16, u16)>,
+    /// Compositor preview while the X client is still drawing an earlier size.
+    resize_visual_size: Option<(u16, u16)>,
 }
 
 impl WindowData {
@@ -154,6 +156,7 @@ impl WindowData {
             mapped: false,
             pending_fullscreen: None,
             pending_configure_size: None,
+            resize_visual_size: None,
             attrs: WindowAttributes {
                 role: WindowRole::new_basic(override_redirect),
                 override_redirect,
@@ -1326,7 +1329,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         let entity = *self.windows.get(&window)?;
         let win = self.world.get::<&WindowData>(entity).ok()?;
         let role = self.world.get::<&SurfaceRole>(entity).ok()?;
-        if matches!(&*role, SurfaceRole::Toplevel(Some(t)) if t.resizing || win.pending_configure_size.is_some())
+        if matches!(&*role, SurfaceRole::Toplevel(Some(t)) if t.resizing || win.pending_configure_size.is_some() || self.world.get::<&ResizeThrottle>(entity).is_ok())
         {
             Some(win.attrs.dims)
         } else {
@@ -1441,6 +1444,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             let mut win = data.get::<&mut WindowData>().unwrap();
             win.pending_fullscreen = None;
             win.pending_configure_size = None;
+            win.resize_visual_size = None;
             if !win.mapped {
                 return;
             }
