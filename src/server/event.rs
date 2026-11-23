@@ -302,6 +302,10 @@ impl SurfaceEvents {
         serial: u32,
         outer: &mut ServerState<C>,
     ) {
+        let was_resizing = outer
+            .world
+            .get::<&super::resize_throttle::ResizeThrottle>(target)
+            .is_ok();
         let mut resize_step = None;
         let state = &mut outer.inner;
         let data = state.world.entity(target).unwrap();
@@ -354,6 +358,13 @@ impl SurfaceEvents {
 
             if let SurfaceRole::Toplevel(Some(toplevel)) = role {
                 let old = window_data.attrs.dims;
+                if (toplevel.resizing
+                    || was_resizing
+                    || window_data.pending_configure_size.is_some())
+                    && (old.width, old.height) != (width, height)
+                {
+                    window_data.pending_configure_size = Some((width, height));
+                }
                 resize_step = Some(ResizeStep {
                     window,
                     resizing: toplevel.resizing,

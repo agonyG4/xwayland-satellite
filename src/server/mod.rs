@@ -9,7 +9,7 @@ pub(crate) mod selection;
 mod tests;
 
 use self::event::*;
-use self::resize_throttle::ResizeStep;
+use self::resize_throttle::{ResizeStep, ResizeThrottle};
 use crate::xstate::{
     Decorations, MoveResizeDirection, SetState, WindowDims, WindowRole, WmHints, WmName,
     WmNormalHints,
@@ -18,7 +18,7 @@ use crate::{X11Selection, XConnection, timespec_from_millis};
 use clientside::MyWorld;
 use decoration::{DecorationsData, DecorationsDataSatellite};
 use hecs::Entity;
-use log::{debug, error, warn};
+use log::{debug, error, trace, warn};
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::fs::Timespec;
 use smithay_client_toolkit::activation::ActivationState;
@@ -144,6 +144,8 @@ struct WindowData {
     attrs: WindowAttributes,
     output_offset: WindowOutputOffset,
     activation_token: Option<String>,
+    /// Ignore older X11 size notifications until the latest interactive resize is observed.
+    pending_configure_size: Option<(u16, u16)>,
 }
 
 impl WindowData {
@@ -151,6 +153,7 @@ impl WindowData {
         Self {
             mapped: false,
             pending_fullscreen: None,
+            pending_configure_size: None,
             attrs: WindowAttributes {
                 role: WindowRole::new_basic(override_redirect),
                 override_redirect,
@@ -791,6 +794,16 @@ impl<C: XConnection> ServerState<C> {
         }
     }
 
+    pub fn unmap_window(&mut self, window: x::Window) {
+        if let Some(&entity) = self.windows.get(&window)
+            && let Ok(throttle) = self.world.remove_one::<ResizeThrottle>(entity)
+            && throttle.tracking
+        {
+            self.connection.set_damage_tracking(window, false);
+        }
+        self.inner.unmap_window(window);
+    }
+
     pub fn run(&mut self) {
         if let Some(r) = self.queue.prepare_read() {
             let fd = r.connection_fd();
@@ -1308,6 +1321,19 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         !win.mapped || win.attrs.role.is_popup() || win.attrs.role == WindowRole::Notification
     }
 
+    /// Geometry owned by the compositor while resizing or awaiting its X11 configure.
+    pub fn compositor_resize_geometry(&self, window: x::Window) -> Option<WindowDims> {
+        let entity = *self.windows.get(&window)?;
+        let win = self.world.get::<&WindowData>(entity).ok()?;
+        let role = self.world.get::<&SurfaceRole>(entity).ok()?;
+        if matches!(&*role, SurfaceRole::Toplevel(Some(t)) if t.resizing || win.pending_configure_size.is_some())
+        {
+            Some(win.attrs.dims)
+        } else {
+            None
+        }
+    }
+
     pub fn reconfigure_window(&mut self, event: x::ConfigureNotifyEvent) {
         let Some((mut win, data)) = self
             .windows
@@ -1326,6 +1352,16 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             width: event.width(),
             height: event.height(),
         };
+        if let Some(expected) = win.pending_configure_size {
+            if (dims.width, dims.height) != expected {
+                trace!(
+                    "ignoring old size notification for {:?}: {dims:?}, awaiting {expected:?}",
+                    event.window()
+                );
+                return;
+            }
+            win.pending_configure_size = None;
+        }
         if dims == win.attrs.dims {
             return;
         } else if win.attrs.role.is_popup() || win.attrs.role == WindowRole::Notification {
@@ -1394,7 +1430,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         win.mapped = true;
     }
 
-    pub fn unmap_window(&mut self, window: x::Window) {
+    fn unmap_window(&mut self, window: x::Window) {
         let entity = self.windows.get(&window).copied();
 
         {
@@ -1404,6 +1440,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
 
             let mut win = data.get::<&mut WindowData>().unwrap();
             win.pending_fullscreen = None;
+            win.pending_configure_size = None;
             if !win.mapped {
                 return;
             }

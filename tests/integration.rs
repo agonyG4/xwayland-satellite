@@ -2769,3 +2769,87 @@ fn client_init_resize() {
         data.resizing
     );
 }
+
+#[test]
+fn held_resize_expires_without_client_paint_or_input() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let window = connection.new_window(connection.root, 0, 0, 100, 100, false);
+    let surface = f.map_as_toplevel(&mut connection, window);
+
+    for size in [200, 300] {
+        f.testwl.configure_toplevel(
+            surface,
+            size,
+            size,
+            vec![
+                xdg_toplevel::State::Activated,
+                xdg_toplevel::State::Resizing,
+            ],
+        );
+    }
+    // Dispatch Wayland but do not draw into the X window or send more input.
+    f.wait_and_dispatch();
+
+    let geometry = connection.get_reply(&x::GetGeometry {
+        drawable: x::Drawable::Window(window),
+    });
+    assert_eq!((geometry.width(), geometry.height()), (300, 300));
+}
+
+#[test]
+fn client_size_request_cannot_override_interactive_resize() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let window = connection.new_window(connection.root, 0, 0, 100, 100, false);
+    let surface = f.map_as_toplevel(&mut connection, window);
+    f.testwl.configure_toplevel(
+        surface,
+        300,
+        300,
+        vec![
+            xdg_toplevel::State::Activated,
+            xdg_toplevel::State::Resizing,
+        ],
+    );
+    f.wait_and_dispatch();
+
+    connection
+        .send_and_check_request(&x::ChangeWindowAttributes {
+            window,
+            value_list: &[x::Cw::EventMask(x::EventMask::STRUCTURE_NOTIFY)],
+        })
+        .unwrap();
+
+    connection
+        .send_and_check_request(&x::ConfigureWindow {
+            window,
+            value_list: &[x::ConfigWindow::Width(100), x::ConfigWindow::Height(100)],
+        })
+        .unwrap();
+    f.wait_and_dispatch();
+    let geometry = connection.get_reply(&x::GetGeometry {
+        drawable: x::Drawable::Window(window),
+    });
+    assert_eq!((geometry.width(), geometry.height()), (300, 300));
+    let xcb::Event::X(x::Event::ConfigureNotify(notify)) = connection.await_event() else {
+        panic!("denied size request must receive ConfigureNotify");
+    };
+    assert_eq!((notify.width(), notify.height()), (300, 300));
+
+    // Once the final compositor size has been observed, application requests work again.
+    f.testwl
+        .configure_toplevel(surface, 310, 310, vec![xdg_toplevel::State::Activated]);
+    f.wait_and_dispatch();
+    connection
+        .send_and_check_request(&x::ConfigureWindow {
+            window,
+            value_list: &[x::ConfigWindow::Width(350), x::ConfigWindow::Height(350)],
+        })
+        .unwrap();
+    f.wait_and_dispatch();
+    let geometry = connection.get_reply(&x::GetGeometry {
+        drawable: x::Drawable::Window(window),
+    });
+    assert_eq!((geometry.width(), geometry.height()), (350, 350));
+}

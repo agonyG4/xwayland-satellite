@@ -180,15 +180,7 @@ pub fn main(mut data: impl RunData) -> Option<()> {
     ];
 
     loop {
-        // A held resize configure has to be applied when its client fails to draw in time.
-        let timeout = server_state.resize_throttle_deadline().map(|deadline| {
-            let wait = deadline.saturating_duration_since(std::time::Instant::now());
-            Timespec {
-                tv_sec: wait.as_secs() as i64,
-                tv_nsec: wait.subsec_nanos() as _,
-            }
-        });
-        match poll(&mut fds, timeout.as_ref()) {
+        match poll(&mut fds, None) {
             Ok(_) => {
                 if !fds[3].revents().is_empty() {
                     let status = xwayland_exit_code(&mut quit_rx);
@@ -265,7 +257,16 @@ pub fn main(mut data: impl RunData) -> Option<()> {
             continue;
         }
 
-        match poll(&mut fds, None) {
+        // A held resize must progress even when neither the X client nor input
+        // produces another event. This deadline belongs to the running XWM loop.
+        let timeout = server_state.resize_throttle_deadline().map(|deadline| {
+            let wait = deadline.saturating_duration_since(std::time::Instant::now());
+            Timespec {
+                tv_sec: wait.as_secs() as i64,
+                tv_nsec: wait.subsec_nanos() as _,
+            }
+        });
+        match poll(&mut fds, timeout.as_ref()) {
             Ok(_) => {
                 if !fds[3].revents().is_empty() {
                     let status = xwayland_exit_code(&mut quit_rx);

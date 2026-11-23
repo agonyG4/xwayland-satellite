@@ -514,6 +514,32 @@ impl XState {
                 xcb::Event::X(x::Event::ConfigureRequest(e)) => {
                     debug!("{:?} request: {:?}", e.window(), e.value_mask());
 
+                    // A client can react to an earlier size while an interactive
+                    // resize is already further ahead. Keep compositor authority
+                    // and answer the denied request with the current X geometry.
+                    if let Some(dims) = server_state.compositor_resize_geometry(e.window()) {
+                        let notify = x::ConfigureNotifyEvent::new(
+                            e.window(),
+                            e.window(),
+                            x::WINDOW_NONE,
+                            dims.x,
+                            dims.y,
+                            dims.width,
+                            dims.height,
+                            0,
+                            false,
+                        );
+                        unwrap_or_skip_bad_window_cont!(self.connection.send_and_check_request(
+                            &x::SendEvent {
+                                propagate: false,
+                                destination: x::SendEventDest::Window(e.window()),
+                                event_mask: x::EventMask::STRUCTURE_NOTIFY,
+                                event: &notify,
+                            }
+                        ));
+                        continue;
+                    }
+
                     let mut list = Vec::new();
                     let mask = e.value_mask();
 

@@ -42,7 +42,7 @@ pub(super) struct ResizeThrottle {
     /// The newest configure held back while waiting for the client to draw.
     held_serial: Option<u32>,
     /// Damage reports are enabled for the window.
-    tracking: bool,
+    pub(super) tracking: bool,
 }
 
 #[derive(Debug)]

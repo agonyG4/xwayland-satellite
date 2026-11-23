@@ -2878,6 +2878,118 @@ fn ending_an_interactive_resize_applies_at_once() {
 }
 
 #[test]
+fn late_x11_resize_notification_does_not_replace_the_final_size() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let window = Window::new(1);
+    let (_, surface) = f.create_toplevel(&comp, window);
+
+    f.resize_configure(surface, 200, true);
+    f.resize_configure(surface, 310, false);
+
+    // The X server can still be reporting the previous ConfigureWindow when
+    // Wayland has already delivered the final configure.
+    f.reconfigure_window(
+        window,
+        WindowDims {
+            x: 0,
+            y: 0,
+            width: 200,
+            height: 200,
+        },
+        false,
+    );
+    f.assert_window_dimensions(
+        window,
+        surface,
+        WindowDims {
+            x: 0,
+            y: 0,
+            width: 310,
+            height: 310,
+        },
+    );
+}
+
+#[test]
+fn final_resize_notification_allows_subsequent_client_geometry() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let window = Window::new(1);
+    let (root, surface) = f.create_toplevel(&comp, window);
+    f.resize_configure(surface, 200, true);
+    f.resize_configure(surface, 310, false);
+
+    f.reconfigure_window(
+        window,
+        WindowDims {
+            x: 0,
+            y: 0,
+            width: 310,
+            height: 310,
+        },
+        false,
+    );
+    assert!(f.satellite.compositor_resize_geometry(window).is_none());
+
+    f.reconfigure_window(
+        window,
+        WindowDims {
+            x: 0,
+            y: 0,
+            width: 350,
+            height: 350,
+        },
+        false,
+    );
+    // Flush the viewport update with a real commit from the existing surface.
+    root.obj.send_request(Req::<WlSurface>::Commit).unwrap();
+    f.run();
+    f.assert_window_dimensions(
+        window,
+        surface,
+        WindowDims {
+            x: 0,
+            y: 0,
+            width: 350,
+            height: 350,
+        },
+    );
+}
+
+#[test]
+fn unmapping_resize_allows_new_unmapped_geometry() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let window = Window::new(1);
+    let (_, surface) = f.create_toplevel(&comp, window);
+    f.resize_configure(surface, 200, true);
+    f.satellite.unmap_window(window);
+    f.reconfigure_window(
+        window,
+        WindowDims {
+            x: 0,
+            y: 0,
+            width: 350,
+            height: 350,
+        },
+        false,
+    );
+    let entity = f.satellite.windows[&window];
+    let win = f.satellite.world.get::<&super::WindowData>(entity).unwrap();
+    assert_eq!((win.attrs.dims.width, win.attrs.dims.height), (350, 350));
+}
+
+#[test]
+fn unmapping_resize_cancels_held_configures() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let window = Window::new(1);
+    let (_, surface) = f.create_toplevel(&comp, window);
+    f.resize_configure(surface, 200, true);
+    f.resize_configure(surface, 300, true);
+    f.satellite.unmap_window(window);
+    assert!(f.satellite.resize_throttle_deadline().is_none());
+    assert!(!f.connection().damage_tracked.contains(&window));
+}
+
+#[test]
 fn interactive_resize_stops_waiting_for_a_client_that_does_not_draw() {
     let (mut f, comp) = TestFixture::new_with_compositor();
     let window = Window::new(1);
