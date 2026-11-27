@@ -64,8 +64,9 @@ pub(super) struct ResizeThrottle {
 struct AwaitingPaint {
     width: u16,
     height: u16,
-    started: Instant,
-    deadline: Instant,
+    // Until ConfigureWindow has actually been issued, there is no paint deadline.
+    started: Option<Instant>,
+    deadline: Option<Instant>,
 }
 
 impl<C: XConnection> ServerState<C> {
@@ -84,7 +85,7 @@ impl<C: XConnection> ServerState<C> {
         let Some(awaiting) = &throttle.awaiting else {
             return false;
         };
-        if awaiting.deadline <= Instant::now() {
+        if awaiting.deadline.is_some_and(|deadline| deadline <= Instant::now()) {
             throttle.awaiting = None;
             throttle.paint_latency = None;
             return false;
@@ -113,18 +114,43 @@ impl<C: XConnection> ServerState<C> {
             throttle.tracking = self.connection.set_damage_tracking(step.window, true);
         }
         if throttle.tracking && step.size_changed {
-            let started = Instant::now();
             throttle.awaiting = Some(AwaitingPaint {
                 width: step.width,
                 height: step.height,
-                started,
-                deadline: started + paint_timeout(throttle.paint_latency),
+                started: None,
+                deadline: None,
             });
         }
         let finished = throttle.finishing && throttle.awaiting.is_none();
         drop(throttle);
         if finished {
             self.finish_resize_tracking(target, step.window);
+        }
+    }
+
+    /// Start the paint clock only after the X request has actually been sent.
+    /// A failed configure must not leave a window stuck in compositor ownership.
+    pub(super) fn note_resize_request_sent(&mut self, target: Entity, window: x::Window, dims: PendingSurfaceState, sent: bool) {
+        let Ok(mut throttle) = self.world.get::<&mut ResizeThrottle>(target) else {
+            return;
+        };
+        if !sent {
+            drop(throttle);
+            if let Ok(mut win) = self.world.get::<&mut WindowData>(target) {
+                win.pending_configure_size = None;
+                win.resize_visual_size = None;
+            }
+            self.finish_resize_tracking(target, window);
+            return;
+        }
+        let timeout = paint_timeout(throttle.paint_latency);
+        if let Some(awaiting) = throttle.awaiting.as_mut()
+            && awaiting.started.is_none()
+            && (i32::from(awaiting.width), i32::from(awaiting.height)) == (dims.width, dims.height)
+        {
+            let now = Instant::now();
+            awaiting.started = Some(now);
+            awaiting.deadline = Some(now + timeout);
         }
     }
 
@@ -154,7 +180,10 @@ impl<C: XConnection> ServerState<C> {
             if !whole_frame || size != (awaiting.width, awaiting.height) {
                 return;
             }
-            let sample = awaiting.started.elapsed();
+            let Some(started) = awaiting.started else {
+                return;
+            };
+            let sample = started.elapsed();
             throttle.paint_latency = Some(throttle.paint_latency.map_or(sample, |previous| {
                 previous.mul_f64(0.75) + sample.mul_f64(0.25)
             }));
@@ -178,7 +207,7 @@ impl<C: XConnection> ServerState<C> {
             .query::<&ResizeThrottle>()
             .iter()
             .filter(|(_, throttle)| throttle.held_serial.is_some() || throttle.finishing)
-            .filter_map(|(_, throttle)| throttle.awaiting.as_ref().map(|a| a.deadline))
+            .filter_map(|(_, throttle)| throttle.awaiting.as_ref().and_then(|a| a.deadline))
             .min()
     }
 
@@ -193,7 +222,8 @@ impl<C: XConnection> ServerState<C> {
                     && throttle
                         .awaiting
                         .as_ref()
-                        .is_some_and(|a| a.deadline <= now)
+                        .and_then(|a| a.deadline)
+                        .is_some_and(|deadline| deadline <= now)
             })
             .map(|(entity, (window, throttle))| {
                 throttle.awaiting = None;
