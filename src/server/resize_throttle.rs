@@ -24,6 +24,15 @@ use std::time::{Duration, Instant};
 
 /// Longest wait for a client to draw at the size it was given before the next one is applied.
 pub(super) const RESIZE_PAINT_TIMEOUT: Duration = Duration::from_millis(40);
+const MIN_RESIZE_PAINT_TIMEOUT: Duration = Duration::from_millis(16);
+
+// A successful full paint is evidence for the next wait, not a promise.
+// Leave headroom for client scheduling jitter and retain a bounded fallback.
+fn paint_timeout(sample: Option<Duration>) -> Duration {
+    sample.map_or(RESIZE_PAINT_TIMEOUT, |sample| {
+        sample.saturating_mul(2).clamp(MIN_RESIZE_PAINT_TIMEOUT, RESIZE_PAINT_TIMEOUT)
+    })
+}
 
 /// The outcome of applying an xdg toplevel configure, as seen by the resize throttle.
 pub(super) struct ResizeStep {
@@ -45,6 +54,8 @@ pub(super) struct ResizeThrottle {
     held_serial: Option<u32>,
     /// The pointer was released; retain ownership until the final paint or timeout.
     finishing: bool,
+    /// Smoothed full-paint duration, local to this resize interaction.
+    paint_latency: Option<Duration>,
     /// Damage reports are enabled for the window.
     pub(super) tracking: bool,
 }
@@ -53,6 +64,7 @@ pub(super) struct ResizeThrottle {
 struct AwaitingPaint {
     width: u16,
     height: u16,
+    started: Instant,
     deadline: Instant,
 }
 
@@ -74,6 +86,7 @@ impl<C: XConnection> ServerState<C> {
         };
         if awaiting.deadline <= Instant::now() {
             throttle.awaiting = None;
+            throttle.paint_latency = None;
             return false;
         }
         trace!("holding resize configure {serial} until the client draws");
@@ -100,10 +113,12 @@ impl<C: XConnection> ServerState<C> {
             throttle.tracking = self.connection.set_damage_tracking(step.window, true);
         }
         if throttle.tracking && step.size_changed {
+            let started = Instant::now();
             throttle.awaiting = Some(AwaitingPaint {
                 width: step.width,
                 height: step.height,
-                deadline: Instant::now() + RESIZE_PAINT_TIMEOUT,
+                started,
+                deadline: started + paint_timeout(throttle.paint_latency),
             });
         }
         let finished = throttle.finishing && throttle.awaiting.is_none();
@@ -139,6 +154,10 @@ impl<C: XConnection> ServerState<C> {
             if !whole_frame || size != (awaiting.width, awaiting.height) {
                 return;
             }
+            let sample = awaiting.started.elapsed();
+            throttle.paint_latency = Some(throttle.paint_latency.map_or(sample, |previous| {
+                previous.mul_f64(0.75) + sample.mul_f64(0.25)
+            }));
             throttle.awaiting = None;
             (throttle.held_serial.take(), throttle.finishing)
         };
@@ -178,6 +197,7 @@ impl<C: XConnection> ServerState<C> {
             })
             .map(|(entity, (window, throttle))| {
                 throttle.awaiting = None;
+                throttle.paint_latency = None;
                 (
                     entity,
                     *window,
@@ -194,5 +214,18 @@ impl<C: XConnection> ServerState<C> {
                 SurfaceEvents::apply_xdg_configure(entity, None, self);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paint_timeout_is_bounded_and_has_headroom() {
+        assert_eq!(paint_timeout(None), Duration::from_millis(40));
+        assert_eq!(paint_timeout(Some(Duration::from_millis(3))), Duration::from_millis(16));
+        assert_eq!(paint_timeout(Some(Duration::from_millis(12))), Duration::from_millis(24));
+        assert_eq!(paint_timeout(Some(Duration::from_millis(100))), Duration::from_millis(40));
     }
 }
