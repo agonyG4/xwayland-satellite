@@ -841,10 +841,11 @@ impl<C: XConnection> ServerState<C> {
             .map(|(e, (win, dims))| (e, (*win, *dims)))
             .collect::<Vec<_>>();
         for (entity, (win, dims)) in iter.into_iter() {
-            self.connection.set_window_dims(win, dims);
+            let sent = self.connection.set_window_dims(win, dims);
             self.world
                 .remove_one::<PendingSurfaceState>(entity)
                 .unwrap();
+            self.note_resize_request_sent(entity, win, dims, sent);
         }
 
         if self.global_output_offset.x.owner.is_none()
