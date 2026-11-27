@@ -306,12 +306,19 @@ impl SurfaceEvents {
         let (role, window_data, scale_factor) = query.get().unwrap();
         let xdg = role.xdg_mut().unwrap();
         xdg.surface.ack_configure(serial);
+        let mut changed = false;
         if let Some(pending) = xdg.pending {
             let dims = configured_window_geometry(pending, scale_factor.0, window_data, role);
-            window_data.resize_visual_size = Some((dims.width as u16, dims.height as u16));
+            let size = (dims.width as u16, dims.height as u16);
+            changed = window_data.resize_visual_size != Some(size);
+            window_data.resize_visual_size = Some(size);
         }
         drop(query);
-        update_surface_viewport(&state.world, state.world.query_one(target).unwrap());
+        // Still acknowledge and commit each serial, but avoid rebuilding the
+        // viewport and decorations when the rounded preview size is unchanged.
+        if changed {
+            update_surface_viewport(&state.world, state.world.query_one(target).unwrap());
+        }
         data.get::<&client::wl_surface::WlSurface>()
             .unwrap()
             .commit();
